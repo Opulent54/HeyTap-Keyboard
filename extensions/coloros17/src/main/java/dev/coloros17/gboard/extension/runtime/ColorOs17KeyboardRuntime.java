@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 import dev.coloros17.gboard.extension.blur.ColorOs17BlurController;
+import dev.coloros17.gboard.extension.blur.ScrollEdgeBlurController;
 import dev.coloros17.gboard.extension.drawable.CouiActionKeyDrawable;
 import dev.coloros17.gboard.extension.drawable.CouiGlassKeyDrawable;
 import dev.coloros17.gboard.extension.drawable.CouiVectorIcons;
@@ -275,6 +276,7 @@ public final class ColorOs17KeyboardRuntime {
             SpacebarRamblerController.get().reset();
             SessionState state = SESSIONS.remove(inputView);
             if (state != null) {
+                state.scrollEdgeBlur.detachAll();
                 teardownSession(inputView, state);
             }
         } catch (Throwable ignored) {
@@ -298,6 +300,7 @@ public final class ColorOs17KeyboardRuntime {
                 SpacebarRamblerController.get().reset();
                 SessionState state = SESSIONS.get(inputView);
                 if (state != null) {
+                    state.scrollEdgeBlur.detachAll();
                     scheduleHideGrace(inputView, state);
                 }
             }
@@ -429,12 +432,19 @@ public final class ColorOs17KeyboardRuntime {
         return null;
     }
 
+    private static final int KEYCODE_LAUNCH_VOICE_IME = -10042;
+    private static final int KEYCODE_LAUNCH_JETSON_IME = -10217;
+    private static final int KEYCODE_RAMBLER_DOWN = -10225;
+    private static final int KEYCODE_RAMBLER_UP = -10224;
+
     /**
-     * Rewritten at patch time to construct {@code KeyData(-10217, null, null, Integer.MAX_VALUE)},
-     * wrap it into an {@code Event} tagged with {@code VoiceImeUtils}'s sentinel source, and send
-     * it through Gboard's dispatcher. Returns {@code false} when unpatched.
+     * Rewritten at patch time to construct {@code KeyData(keyCode, null, "", Integer.MAX_VALUE)},
+     * wrap it into an {@code Event} (optionally tagged with {@code VoiceImeUtils}'s sentinel
+     * source), and dispatch it through Gboard's extension event consumer (falling back to the
+     * dispatcher's void send method if unavailable). Returns {@code true} only when an extension
+     * consumed the event (or the fallback sent it). Returns {@code false} when unpatched.
      */
-    static boolean dispatchLaunchJetsonHost(Object dispatcher) {
+    static boolean dispatchVoiceKeyCodeHost(Object dispatcher, int keyCode, boolean withSentinel) {
         return false;
     }
 
@@ -449,7 +459,19 @@ public final class ColorOs17KeyboardRuntime {
             if (dispatcher == null) {
                 return false;
             }
-            return dispatchLaunchJetsonHost(dispatcher);
+            // 1. Rambler v1 (ad_activation_type == 1): LAUNCH_JETSON_IME (-10217) + sentinel.
+            if (dispatchVoiceKeyCodeHost(dispatcher, KEYCODE_LAUNCH_JETSON_IME, true)) {
+                return true;
+            }
+            // 2. Rambler v2 (ad_activation_type == 2, used by jasonwu1994/Gboard-patches):
+            //    RAMBLER_DOWN (-10225) starts (or arms stop), immediate RAMBLER_UP (-10224)
+            //    keeps hands-free listening (< 1000ms) or completes the stop toggle.
+            if (dispatchVoiceKeyCodeHost(dispatcher, KEYCODE_RAMBLER_DOWN, false)) {
+                dispatchVoiceKeyCodeHost(dispatcher, KEYCODE_RAMBLER_UP, false);
+                return true;
+            }
+            // 3. Fallback: Standard Voice dictation via LAUNCH_VOICE_IME (-10042).
+            return dispatchVoiceKeyCodeHost(dispatcher, KEYCODE_LAUNCH_VOICE_IME, false);
         } catch (Throwable ignored) {
             return false;
         }
@@ -859,7 +881,7 @@ public final class ColorOs17KeyboardRuntime {
 
         // 2. Discover & style inner surfaces, keycaps, toolbar pills, Enter button, Toolbox menu, icons & font
         if (state.structureDirty || canaryStale || cachedRoot != root) {
-            discoverTargets(inputView, root, state);
+            discoverTargets(inputView, root, state, density);
             state.structureDirty = false;
         }
         boolean layoutChanged = applyTargets(root, state, cfg, palette, density);
@@ -881,15 +903,16 @@ public final class ColorOs17KeyboardRuntime {
         return layoutChanged;
     }
 
-    private static void discoverTargets(View inputView, View root, SessionState state) {
+    private static void discoverTargets(View inputView, View root, SessionState state, float density) {
         state.targets.clear();
         state.wrapperClearTargets.clear();
         state.bodyAreas.clear();
+        state.scrollablePanels.clear();
         state.accessPointsBar = null;
         state.mainHeaderArea = null;
-        collectTargets(root, root, state);
+        collectTargets(root, root, state, density);
         if (inputView != null && inputView != root) {
-            collectOverlayPanels(inputView, root, state);
+            collectOverlayPanels(inputView, root, state, density);
         }
     }
 
@@ -897,8 +920,11 @@ public final class ColorOs17KeyboardRuntime {
      * Scans visible siblings of .keyboard-base-area inside InputView (such as AccessPointsPanelV2
      * and one-handed side controls) so overlay panels match the frosted glass theme.
      */
-    private static void collectOverlayPanels(View view, View skipSubtree, SessionState state) {
+    private static void collectOverlayPanels(View view, View skipSubtree, SessionState state, float density) {
         if (view == null || view == skipSubtree || view.getVisibility() != View.VISIBLE) return;
+        if (ScrollEdgeBlurController.isScrollableCandidate(view, density)) {
+            state.scrollablePanels.add(new WeakReference<>((ViewGroup) view));
+        }
         Object rawTag = view.getTag();
         if (rawTag instanceof String tag && hasToken(tag, ".side-frame-button")) {
             state.targets.add(new TaggedTarget(view, tag, KIND_CIRCLE_PILL));
@@ -911,19 +937,24 @@ public final class ColorOs17KeyboardRuntime {
                 || clsName.endsWith(".AccessPointsPanelEditPage")) {
             state.targets.add(new TaggedTarget(view, ".access-points-panel", KIND_SURFACE));
             if (view instanceof ViewGroup panelVg) {
-                collectAccessPointsPanelTargets(panelVg, state);
+                collectAccessPointsPanelTargets(panelVg, state, density);
             }
             return;
         }
         if (view instanceof ViewGroup vg) {
             for (int i = 0, c = vg.getChildCount(); i < c; i++) {
-                collectOverlayPanels(vg.getChildAt(i), skipSubtree, state);
+                collectOverlayPanels(vg.getChildAt(i), skipSubtree, state, density);
             }
         }
     }
 
-    private static void collectTargets(View view, View keyboardRoot, SessionState state) {
+    private static void collectTargets(View view, View keyboardRoot, SessionState state, float density) {
         if (view == null || view.getVisibility() != View.VISIBLE) return;
+
+        // Detect vertically scrollable expression/clipboard panels for progressive scroll edge blur.
+        if (ScrollEdgeBlurController.isScrollableCandidate(view, density)) {
+            state.scrollablePanels.add(new WeakReference<>((ViewGroup) view));
+        }
 
         // Detect Gboard's unobfuscated AccessPointsBar for right-aligned ColorOS 17 toolbar layout
         String clsName = view.getClass().getName();
@@ -939,7 +970,7 @@ public final class ColorOs17KeyboardRuntime {
                 || clsName.endsWith(".AccessPointsPanelEditPage")) {
             state.targets.add(new TaggedTarget(view, ".access-points-panel", KIND_SURFACE));
             if (view instanceof ViewGroup panelVg) {
-                collectAccessPointsPanelTargets(panelVg, state);
+                collectAccessPointsPanelTargets(panelVg, state, density);
             }
             return;
         }
@@ -947,7 +978,7 @@ public final class ColorOs17KeyboardRuntime {
         int startIndex = state.targets.size();
         if (view instanceof ViewGroup group) {
             for (int i = 0, count = group.getChildCount(); i < count; i++) {
-                collectTargets(group.getChildAt(i), keyboardRoot, state);
+                collectTargets(group.getChildAt(i), keyboardRoot, state, density);
             }
         }
         Object rawTag = view.getTag();
@@ -988,7 +1019,10 @@ public final class ColorOs17KeyboardRuntime {
         }
     }
 
-    private static void collectAccessPointsPanelTargets(ViewGroup group, SessionState state) {
+    private static void collectAccessPointsPanelTargets(ViewGroup group, SessionState state, float density) {
+        if (ScrollEdgeBlurController.isScrollableCandidate(group, density)) {
+            state.scrollablePanels.add(new WeakReference<>(group));
+        }
         for (int i = 0, c = group.getChildCount(); i < c; i++) {
             View child = group.getChildAt(i);
             if (child.getVisibility() != View.VISIBLE) continue;
@@ -1003,7 +1037,7 @@ public final class ColorOs17KeyboardRuntime {
                 state.targets.add(new TaggedTarget(child, ".access-points-panel-bg", KIND_SURFACE));
             }
             if (child instanceof ViewGroup sub) {
-                collectAccessPointsPanelTargets(sub, state);
+                collectAccessPointsPanelTargets(sub, state, density);
             }
         }
     }
@@ -1422,6 +1456,16 @@ public final class ColorOs17KeyboardRuntime {
         }
         if (!cfg.enabled || !cfg.spacebarWaveformEnabled) {
             SpacebarRamblerController.get().reset();
+        }
+        state.scrollEdgeBlur.detachMissingOrDetached();
+        if (cfg.enabled && !state.scrollablePanels.isEmpty()) {
+            boolean enableScrollBlur = cfg.effectiveBlur(root.getContext());
+            for (int i = 0, n = state.scrollablePanels.size(); i < n; i++) {
+                ViewGroup sv = state.scrollablePanels.get(i).get();
+                if (sv != null && sv.isAttachedToWindow() && sv.getVisibility() == View.VISIBLE) {
+                    state.scrollEdgeBlur.attachOrUpdate(sv, palette.panelFill, enableScrollBlur, density);
+                }
+            }
         }
         return layoutChanged;
     }
@@ -3064,9 +3108,11 @@ public final class ColorOs17KeyboardRuntime {
         state.appliedInputH = -1;
         state.appliedInputPadBottom = -1;
         state.lastMissingCanaryScanMs = 0L;
+        state.scrollEdgeBlur.detachAll();
         state.targets.clear();
         state.wrapperClearTargets.clear();
         state.bodyAreas.clear();
+        state.scrollablePanels.clear();
     }
 
     private static void teardownSession(View inputView, SessionState state) {
@@ -3096,9 +3142,11 @@ public final class ColorOs17KeyboardRuntime {
 
     private static final class SessionState {
         final ColorOs17BlurController blurController = new ColorOs17BlurController();
+        final ScrollEdgeBlurController scrollEdgeBlur = new ScrollEdgeBlurController();
         final List<TaggedTarget> targets = new ArrayList<>(64);
         final List<WeakReference<View>> wrapperClearTargets = new ArrayList<>(8);
         final List<WeakReference<View>> bodyAreas = new ArrayList<>(4);
+        final List<WeakReference<ViewGroup>> scrollablePanels = new ArrayList<>(4);
         final Map<View, Rect> originalPaddings = new IdentityHashMap<>();
         final Map<View, Float> originalAlphas = new IdentityHashMap<>();
         final Map<View, ColorStateList> originalBackgroundTints = new IdentityHashMap<>();

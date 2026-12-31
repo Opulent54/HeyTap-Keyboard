@@ -322,6 +322,9 @@ private data class RamblerDispatchTypes(
     val dispatcherType: String,
     val dispatcherSendRef: String,
     val dispatcherSendIsInterface: Boolean,
+    val delegateFieldRef: String?,
+    val delegateImplType: String?,
+    val consumeEventRef: String?,
 )
 
 private fun installDirectRamblerBridge() {
@@ -342,10 +345,62 @@ private fun installDirectRamblerBridge() {
         it.name == "getDispatcherFromModeManagerHost" && it.parameterTypes.size == 1
     } ?: error("getDispatcherFromModeManagerHost stub not found on $KEYBOARD_RUNTIME")
     val dispatchBridge = runtimeClass.methods.firstOrNull {
-        it.name == "dispatchLaunchJetsonHost" && it.parameterTypes.size == 1
-    } ?: error("dispatchLaunchJetsonHost stub not found on $KEYBOARD_RUNTIME")
+        it.name == "dispatchVoiceKeyCodeHost" && it.parameterTypes.size == 3
+    } ?: error("dispatchVoiceKeyCodeHost stub not found on $KEYBOARD_RUNTIME")
 
     val sendOpcode = if (types.dispatcherSendIsInterface) "invoke-interface" else "invoke-virtual"
+    val dispatchSmali = if (types.delegateFieldRef != null && types.delegateImplType != null && types.consumeEventRef != null) {
+        """
+            check-cast p0, ${types.dispatcherType}
+            new-instance v0, ${types.keyDataType}
+            move v1, p1
+            const/4 v2, 0x0
+            const-string v3, ""
+            const v4, 0x7fffffff
+            invoke-direct {v0, v1, v2, v3, v4}, ${types.keyDataCtorRef}
+            invoke-static {v0}, ${types.eventFactoryRef}
+            move-result-object v0
+            if-eqz p2, :skip_sentinel
+            sget-object v1, ${types.sentinelFieldRef}
+            iput-object v1, v0, ${types.eventSourceFieldRef}
+            :skip_sentinel
+            iget-object v1, p0, ${types.delegateFieldRef}
+            instance-of v2, v1, ${types.delegateImplType}
+            if-eqz v2, :fallback_send
+            check-cast v1, ${types.delegateImplType}
+            invoke-virtual {v1, v0}, ${types.consumeEventRef}
+            move-result v0
+            return v0
+            :fallback_send
+            $sendOpcode {p0, v0}, ${types.dispatcherSendRef}
+            const/4 v0, 0x1
+            return v0
+        """.trimIndent()
+    } else {
+        """
+            check-cast p0, ${types.dispatcherType}
+            const/16 v1, $LAUNCH_JETSON_IME_KEYCODE
+            if-ne p1, v1, :skip_void_send
+            new-instance v0, ${types.keyDataType}
+            move v1, p1
+            const/4 v2, 0x0
+            const-string v3, ""
+            const v4, 0x7fffffff
+            invoke-direct {v0, v1, v2, v3, v4}, ${types.keyDataCtorRef}
+            invoke-static {v0}, ${types.eventFactoryRef}
+            move-result-object v0
+            if-eqz p2, :skip_sentinel
+            sget-object v1, ${types.sentinelFieldRef}
+            iput-object v1, v0, ${types.eventSourceFieldRef}
+            :skip_sentinel
+            $sendOpcode {p0, v0}, ${types.dispatcherSendRef}
+            const/4 v0, 0x1
+            return v0
+            :skip_void_send
+            const/4 v0, 0x0
+            return v0
+        """.trimIndent()
+    }
 
     // Only mutate bytecode after all discovery and stub checks succeed.
     replaceMethodBody(
@@ -362,23 +417,8 @@ private fun installDirectRamblerBridge() {
     replaceMethodBody(
         owner = runtimeClass,
         method = dispatchBridge,
-        registerCount = 6,
-        smali = """
-            check-cast p0, ${types.dispatcherType}
-            new-instance v0, ${types.keyDataType}
-            const/16 v1, $LAUNCH_JETSON_IME_KEYCODE
-            const/4 v2, 0x0
-            const-string v3, ""
-            const v4, 0x7fffffff
-            invoke-direct {v0, v1, v2, v3, v4}, ${types.keyDataCtorRef}
-            invoke-static {v0}, ${types.eventFactoryRef}
-            move-result-object v0
-            sget-object v1, ${types.sentinelFieldRef}
-            iput-object v1, v0, ${types.eventSourceFieldRef}
-            $sendOpcode {p0, v0}, ${types.dispatcherSendRef}
-            const/4 v0, 0x1
-            return v0
-        """.trimIndent(),
+        registerCount = 8,
+        smali = dispatchSmali,
     )
     // Only reads p0 (zero scratch registers required).
     startInputMethod.addInstructions(
@@ -484,6 +524,10 @@ private fun discoverRamblerDispatchTypes(): RamblerDispatchTypes {
     }
     val eventSourceFieldRef = "$eventType->${objectFields.single().name}:Ljava/lang/Object;"
 
+    val consumerInfo = runCatching {
+        discoverExtensionConsumer(dispatcherType, dispatcherSendRef.name, eventType)
+    }.getOrNull()
+
     return RamblerDispatchTypes(
         keyDataType = keyDataType,
         keyDataCtorRef = keyDataCtorRef,
@@ -493,7 +537,96 @@ private fun discoverRamblerDispatchTypes(): RamblerDispatchTypes {
         dispatcherType = dispatcherType,
         dispatcherSendRef = dispatcherSendRef.toString(),
         dispatcherSendIsInterface = dispatcherSendIsInterface,
+        delegateFieldRef = consumerInfo?.first,
+        delegateImplType = consumerInfo?.second,
+        consumeEventRef = consumerInfo?.third,
     )
+}
+
+private fun discoverExtensionConsumer(
+    dispatcherType: String,
+    sendMethodName: String,
+    eventType: String,
+): Triple<String, String, String>? {
+    val dispatcherClass = mutableClassDefByOrNull(dispatcherType) ?: return null
+    val sendMethod = dispatcherClass.methods.firstOrNull { m ->
+        !AccessFlags.STATIC.isSet(m.accessFlags) &&
+            m.name == sendMethodName &&
+            m.returnType == "V" &&
+            m.parameterTypes.map { p -> p.toString() } == listOf(eventType)
+    } ?: return null
+    val sendInsns = sendMethod.implementation?.instructions?.toList() ?: return null
+
+    val delegateField = sendInsns.firstNotNullOfOrNull { insn ->
+        val ref = insn.fieldRefOrNull()
+        if (insn.opcode == Opcode.IGET_OBJECT &&
+            ref != null &&
+            ref.definingClass == dispatcherType &&
+            ref.type.startsWith("L")
+        ) {
+            ref
+        } else {
+            null
+        }
+    } ?: return null
+
+    val delegateMethodName = sendInsns.firstNotNullOfOrNull { insn ->
+        val ref = insn.methodRefOrNull()
+        if ((insn.opcode == Opcode.INVOKE_INTERFACE || insn.opcode == Opcode.INVOKE_VIRTUAL) &&
+            ref != null &&
+            ref.definingClass == delegateField.type &&
+            ref.returnType == "V" &&
+            ref.parameterTypes.map { p -> p.toString() } == listOf(eventType)
+        ) {
+            ref.name
+        } else {
+            null
+        }
+    } ?: return null
+
+    val implDef = classDefByOrNull { cls ->
+        !AccessFlags.INTERFACE.isSet(cls.accessFlags) &&
+            (cls.type == delegateField.type || cls.interfaces.contains(delegateField.type)) &&
+            cls.methods.any { m ->
+                !AccessFlags.STATIC.isSet(m.accessFlags) &&
+                    !AccessFlags.ABSTRACT.isSet(m.accessFlags) &&
+                    m.name == delegateMethodName &&
+                    m.returnType == "V" &&
+                    m.parameterTypes.map { p -> p.toString() } == listOf(eventType) &&
+                    m.implementation?.instructions?.any { insn ->
+                        val ref = insn.methodRefOrNull()
+                        insn.opcode == Opcode.INVOKE_VIRTUAL &&
+                            ref != null &&
+                            ref.definingClass == cls.type &&
+                            ref.returnType == "Z" &&
+                            ref.parameterTypes.map { p -> p.toString() } == listOf(eventType)
+                    } == true
+            }
+    } ?: return null
+    val implSend = implDef.methods.firstOrNull { m ->
+        !AccessFlags.STATIC.isSet(m.accessFlags) &&
+            !AccessFlags.ABSTRACT.isSet(m.accessFlags) &&
+            m.name == delegateMethodName &&
+            m.returnType == "V" &&
+            m.parameterTypes.map { p -> p.toString() } == listOf(eventType)
+    } ?: return null
+    val implSendInsns = implSend.implementation?.instructions?.toList() ?: return null
+
+    val consumeRef = implSendInsns.firstNotNullOfOrNull { insn ->
+        val ref = insn.methodRefOrNull()
+        if (insn.opcode == Opcode.INVOKE_VIRTUAL &&
+            ref != null &&
+            ref.definingClass == implDef.type &&
+            ref.returnType == "Z" &&
+            ref.parameterTypes.map { p -> p.toString() } == listOf(eventType)
+        ) {
+            ref.toString()
+        } else {
+            null
+        }
+    } ?: return null
+
+    return Triple(delegateField.toString(), implDef.type, consumeRef)
 }
 
 private fun findDispatcherGetter(
