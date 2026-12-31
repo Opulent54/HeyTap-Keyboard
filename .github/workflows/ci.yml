@@ -54,6 +54,15 @@ jobs:
       - name: Build patches and verify Android APIs
         run: ./gradlew -I .github/gradle/maven-mirror.init.gradle.kts :patches:buildAndroid :patches:generatePatchesList
 
+      - name: Upload Morphe patch bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coloros17-gboard-patches-mpp
+          path: |
+            patches/build/libs/*.mpp
+            !patches/build/libs/*-javadoc.mpp
+            !patches/build/libs/*-sources.mpp
+
       - name: Check base Gboard URL
         id: check_url
         run: |
