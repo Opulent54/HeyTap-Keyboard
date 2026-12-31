@@ -125,7 +125,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Build patches for APK patching
-        run: ./gradlew :patches:buildAndroid
+        run: ./gradlew -I .github/gradle/maven-mirror.init.gradle.kts :patches:buildAndroid
 
       - name: Download patching tools and base Gboard
         id: download
