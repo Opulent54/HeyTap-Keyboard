@@ -31,9 +31,9 @@ public final class SpacebarRamblerController implements Choreographer.FrameCallb
     private static final long MAX_HOLD_MS = 550L;
     private static final long TRIGGER_GRACE_MS = 1800L;
     private static final long VOICE_POLL_INTERVAL_MS = 140L;
-    private static final float FADE_IN_SPEED = 4.8f;   // ~210ms ramp up
-    private static final float FADE_OUT_SPEED = 4.2f;  // ~240ms ramp down
-    private static final float PHASE_SPEED_RAD = 4.9f; // smooth organic audio wave speed
+    private static final float FADE_IN_SPEED = 3.4f;   // ~295ms silky bloom-in
+    private static final float FADE_OUT_SPEED = 3.2f;  // ~310ms silky retract
+    private static final float PHASE_SPEED_RAD = 3.5f; // graceful flowing ribbon speed
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable holdRunnable = this::onHoldTimeout;
