@@ -29,6 +29,7 @@ public final class CouiGlassKeyDrawable extends Drawable {
     public static final int ROLE_POPUP = 5;
 
     private static final float[] WAVEFORM_RATIOS = {0.18f, 0.50f, 1.00f, 0.68f, 0.30f, 0.50f, 0.18f};
+    private static final float[] WAVEFORM_ENVELOPE = {0.46f, 0.78f, 1.00f, 0.90f, 0.74f, 0.80f, 0.46f};
 
     private final Drawable original;
     private final int role;
@@ -41,8 +42,10 @@ public final class CouiGlassKeyDrawable extends Drawable {
     private final Paint neighborFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint neighborRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint waveformPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint waveformGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint popupShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF waveBarRect = new RectF();
+    private final RectF waveGlowRect = new RectF();
     private final RectF shadowRectF = new RectF();
 
     private int fillArgb;
@@ -55,6 +58,9 @@ public final class CouiGlassKeyDrawable extends Drawable {
     private int configVersion;
     private int appliedKeyGapDp = Integer.MIN_VALUE;
     private boolean showSpacebarWaveform;
+    private int waveformAccentColor;
+    private float waveformActiveProgress;
+    private float waveformPhase;
 
     private boolean isActivated;
     private boolean isPressed;
@@ -192,6 +198,25 @@ public final class CouiGlassKeyDrawable extends Drawable {
         this.neighborLightX = localLightX;
         this.neighborLightY = localLightY;
         this.neighborRadiusPx = radiusPx;
+        invalidateSelf();
+    }
+
+    public void setWaveformAccentColor(int accentColor) {
+        if (this.waveformAccentColor == accentColor) return;
+        this.waveformAccentColor = accentColor;
+        if (waveformActiveProgress > 0.005f) {
+            invalidateSelf();
+        }
+    }
+
+    public void setWaveformAnimState(float activeProgress, float phase) {
+        float clamped = Math.max(0f, Math.min(1f, activeProgress));
+        if (Math.abs(this.waveformActiveProgress - clamped) < 0.002f
+                && (clamped <= 0.002f || Math.abs(this.waveformPhase - phase) < 0.004f)) {
+            return;
+        }
+        this.waveformActiveProgress = clamped;
+        this.waveformPhase = phase;
         invalidateSelf();
     }
 
@@ -381,7 +406,7 @@ public final class CouiGlassKeyDrawable extends Drawable {
 
             // Signature ColorOS 17 / XiaoBu 7-bar audio waveform icon centered on spacebar
             if (role == ROLE_SPACE && showSpacebarWaveform && w > 40 && h > 20) {
-                drawSpacebarWaveform(canvas, w, h);
+                drawSpacebarWaveform(canvas, w, h, effRadius);
             }
         } catch (Throwable ignored) {
             // Never escape View draw traversal
@@ -390,22 +415,74 @@ public final class CouiGlassKeyDrawable extends Drawable {
         }
     }
 
-    private void drawSpacebarWaveform(Canvas canvas, int w, int h) {
-        waveformPaint.setColor(dark ? 0xDEFFFFFF : 0xB8000000);
+    private void drawSpacebarWaveform(Canvas canvas, int w, int h, float effRadius) {
+        float active = waveformActiveProgress;
+        int idleColor = dark ? 0xDEFFFFFF : 0xB8000000;
+        int barColor = idleColor;
+
         float barW = Math.max(2f, 2.15f * density);
-        float step = 4.05f * density;
-        float maxBarH = Math.min(h * 0.52f, 17.5f * density);
+        float step = 4.05f * density * (1f + 0.16f * active);
+        float maxBarH = Math.min(h * 0.56f, 17.5f * density * (1f + 0.22f * active));
         float totalW = step * (WAVEFORM_RATIOS.length - 1);
         float startX = (w - totalW) * 0.5f;
         float cy = h * 0.5f;
         float capR = barW * 0.5f;
 
+        if (active > 0.005f) {
+            int accentBase = waveformAccentColor != 0
+                    ? (waveformAccentColor | 0xFF000000)
+                    : (dark ? 0xFF6FA8FF : 0xFF1A73E8);
+            int accentColor = dark ? blendColors(accentBase, Color.WHITE, 0.26f) : accentBase;
+            barColor = blendColors(idleColor, accentColor, active);
+
+            // Soft luminous aura behind the active 7-bar waveform, clipped to spacebar bounds.
+            ensureClipPath(w, h, effRadius);
+            int clipSaved = canvas.save();
+            canvas.clipPath(clipPath);
+            float pulse = 0.85f + 0.15f * (float) Math.sin(waveformPhase * 0.85f);
+            float glowHalfW = totalW * 0.5f + 16f * density + 10f * density * pulse;
+            float glowHalfH = Math.min(h * 0.46f, maxBarH * 0.88f + 5f * density);
+            int outerAlpha = Math.round(active * pulse * (dark ? 34f : 26f));
+            int innerAlpha = Math.round(active * pulse * (dark ? 52f : 38f));
+            int accentRgb = accentColor & 0x00FFFFFF;
+
+            waveformGlowPaint.setColor((outerAlpha << 24) | accentRgb);
+            waveGlowRect.set(w * 0.5f - glowHalfW * 1.35f, cy - glowHalfH * 1.15f,
+                    w * 0.5f + glowHalfW * 1.35f, cy + glowHalfH * 1.15f);
+            canvas.drawRoundRect(waveGlowRect, glowHalfH * 1.15f, glowHalfH * 1.15f, waveformGlowPaint);
+
+            waveformGlowPaint.setColor((innerAlpha << 24) | accentRgb);
+            waveGlowRect.set(w * 0.5f - glowHalfW * 0.9f, cy - glowHalfH * 0.85f,
+                    w * 0.5f + glowHalfW * 0.9f, cy + glowHalfH * 0.85f);
+            canvas.drawRoundRect(waveGlowRect, glowHalfH * 0.85f, glowHalfH * 0.85f, waveformGlowPaint);
+            canvas.restoreToCount(clipSaved);
+        }
+
+        waveformPaint.setColor(barColor);
+        float maxStaticH = Math.min(h * 0.52f, 17.5f * density);
         for (int i = 0; i < WAVEFORM_RATIOS.length; i++) {
-            float bh = Math.max(barW, maxBarH * WAVEFORM_RATIOS[i]);
+            float idleH = Math.max(barW, maxStaticH * WAVEFORM_RATIOS[i]);
+            float bh = idleH;
+            if (active > 0.005f) {
+                float w1 = (float) Math.sin(waveformPhase * 1.55f + i * 0.92f);
+                float w2 = (float) Math.sin(waveformPhase * 2.45f - i * 1.37f + 0.6f);
+                float energy = 0.24f + 0.76f * (0.5f + 0.30f * w1 + 0.20f * w2);
+                float animH = Math.max(barW * 1.1f, maxBarH * WAVEFORM_ENVELOPE[i] * energy);
+                bh = idleH + (animH - idleH) * active;
+            }
             float cx = startX + i * step;
             waveBarRect.set(cx - capR, cy - bh * 0.5f, cx + capR, cy + bh * 0.5f);
             canvas.drawRoundRect(waveBarRect, capR, capR, waveformPaint);
         }
+    }
+
+    private static int blendColors(int c1, int c2, float t) {
+        float inv = 1f - t;
+        int a = Math.round(Color.alpha(c1) * inv + Color.alpha(c2) * t);
+        int r = Math.round(Color.red(c1) * inv + Color.red(c2) * t);
+        int g = Math.round(Color.green(c1) * inv + Color.green(c2) * t);
+        int b = Math.round(Color.blue(c1) * inv + Color.blue(c2) * t);
+        return Color.argb(a, r, g, b);
     }
 
     private void ensureClipPath(int w, int h, float r) {

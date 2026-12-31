@@ -15,7 +15,9 @@ import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.TypedValue;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -36,6 +38,7 @@ import dev.coloros17.gboard.extension.drawable.CouiActionKeyDrawable;
 import dev.coloros17.gboard.extension.drawable.CouiGlassKeyDrawable;
 import dev.coloros17.gboard.extension.drawable.CouiVectorIcons;
 import dev.coloros17.gboard.extension.motion.DampedSpringEngine;
+import dev.coloros17.gboard.extension.motion.SpacebarRamblerController;
 import dev.coloros17.gboard.extension.shader.CouiContourShaderEngine;
 import dev.coloros17.gboard.extension.theme.ColorOs17Palette;
 import dev.coloros17.gboard.extension.theme.ColorOs17Prefs;
@@ -268,6 +271,7 @@ public final class ColorOs17KeyboardRuntime {
         try {
             if (inputView == null) return;
             DampedSpringEngine.get().resetAll();
+            SpacebarRamblerController.get().reset();
             SessionState state = SESSIONS.remove(inputView);
             if (state != null) {
                 teardownSession(inputView, state);
@@ -290,6 +294,7 @@ public final class ColorOs17KeyboardRuntime {
                 applyIfReady(inputView, state);
             } else {
                 DampedSpringEngine.get().resetAll();
+                SpacebarRamblerController.get().reset();
                 SessionState state = SESSIONS.get(inputView);
                 if (state != null) {
                     scheduleHideGrace(inputView, state);
@@ -337,6 +342,208 @@ public final class ColorOs17KeyboardRuntime {
             if (dx * dx + dy * dy <= rSq) {
                 out.add(v);
             }
+        }
+    }
+
+    /**
+     * Returns the visible spacebar view containing the given screen coordinates, or {@code null}.
+     */
+    public static View findSpacebarViewAt(View inputView, float rawX, float rawY) {
+        SessionState state = inputView != null ? SESSIONS.get(inputView) : null;
+        if (state == null) {
+            state = activeSessionRef != null ? activeSessionRef.get() : null;
+        }
+        if (state == null || state.hiding) return null;
+
+        int[] loc = new int[2];
+        for (int i = 0, n = state.targets.size(); i < n; i++) {
+            TaggedTarget t = state.targets.get(i);
+            if (t.kind != KIND_SPACE_KEY) continue;
+            View v = t.view.get();
+            if (v == null || !v.isAttachedToWindow() || v.getVisibility() != View.VISIBLE) continue;
+            int w = v.getWidth();
+            int h = v.getHeight();
+            if (w <= 0 || h <= 0) continue;
+            v.getLocationOnScreen(loc);
+            if (rawX >= loc[0] && rawX <= loc[0] + w && rawY >= loc[1] && rawY <= loc[1] + h) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns {@code true} when Gboard appears to be actively listening for voice / Rambler input.
+     */
+    public static boolean isVoiceInputActive(View inputView) {
+        if (inputView == null || !inputView.isAttachedToWindow() || inputView.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        return hasActiveVoiceIndicator(inputView);
+    }
+
+    private static boolean hasActiveVoiceIndicator(View view) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return false;
+        Object rawTag = view.getTag();
+        if (rawTag instanceof String tag) {
+            if (tag.contains(".voice-active-mic-circle")
+                    || tag.contains(".for-sticky-mic")
+                    || tag.contains(".for-voice-ring-animation")
+                    || tag.contains(".for-voice-animation")) {
+                return view.getWidth() > 0 && view.getHeight() > 0;
+            }
+            if (tag.contains(".icon.for-header-icon.for-mic") && view instanceof ImageView img) {
+                String desc = resolveKeyContentDescription(img);
+                if (desc.contains("listening") || desc.contains("stop") || desc.contains("pause")) {
+                    return true;
+                }
+            }
+        }
+        if (view instanceof ViewGroup group) {
+            for (int i = 0, c = group.getChildCount(); i < c; i++) {
+                if (hasActiveVoiceIndicator(group.getChildAt(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Locates Gboard's toolbar mic / Rambler button (avoiding the left-side Close/Cancel button)
+     * and dispatches a synthetic tap through InputView so Gboard's MotionEventHandler activates
+     * Rambler identically to tapping the mic icon.
+     */
+    public static boolean triggerRamblerVoiceInput(View inputView) {
+        if (inputView == null || !inputView.isAttachedToWindow()) return false;
+        SessionState state = SESSIONS.get(inputView);
+        View target = findMicTriggerTarget(inputView, state);
+        if (target == null || !target.isAttachedToWindow() || target.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        View tapTarget = resolveSoftKeyAncestor(target);
+        if (dispatchSyntheticTap(inputView, tapTarget)) {
+            return true;
+        }
+        try {
+            return tapTarget.performClick();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static View findMicTriggerTarget(View inputView, SessionState state) {
+        int screenW = inputView.getResources().getDisplayMetrics().widthPixels;
+        int[] loc = new int[2];
+
+        // 1. Prefer cached right-side mic icon canary when it's visibly attached and not a close button.
+        if (state != null && state.micIconCanary != null) {
+            ImageView canary = state.micIconCanary.get();
+            if (isValidRightSideMicCandidate(canary, screenW, loc)) {
+                return canary;
+            }
+        }
+
+        // 2. Fall back to scanning visible views for the right-side mic / active sticky-mic button.
+        View[] best = new View[1];
+        int[] bestPriority = new int[]{-1};
+        scanForMicTrigger(inputView, screenW, loc, best, bestPriority);
+        return best[0];
+    }
+
+    private static boolean isValidRightSideMicCandidate(View v, int screenW, int[] loc) {
+        if (v == null || !v.isAttachedToWindow() || v.getVisibility() != View.VISIBLE) return false;
+        if (v.getWidth() <= 0 || v.getHeight() <= 0) return false;
+        String desc = resolveKeyContentDescription(v);
+        if (desc.contains("close") || desc.contains("cancel") || desc.contains("dismiss")) return false;
+        v.getLocationOnScreen(loc);
+        return screenW <= 0 || (loc[0] + v.getWidth() * 0.5f) >= (screenW * 0.5f);
+    }
+
+    private static void scanForMicTrigger(View view, int screenW, int[] loc, View[] best, int[] bestPriority) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return;
+        Object rawTag = view.getTag();
+        String tag = rawTag instanceof String s ? s : "";
+        if (!tag.isEmpty() && view.getWidth() > 0 && view.getHeight() > 0) {
+            int priority = -1;
+            if (tag.contains(".icon.for-header-icon.for-mic")) {
+                if (isValidRightSideMicCandidate(view, screenW, loc)) {
+                    priority = 4;
+                }
+            } else if (tag.contains(".background-icon.for-sticky-mic")
+                    || tag.contains(".voice-active-mic-circle")) {
+                if (isValidRightSideMicCandidate(view, screenW, loc)) {
+                    priority = 3;
+                }
+            } else if (tag.contains(".background-icon.for-mic")) {
+                if (isValidRightSideMicCandidate(view, screenW, loc)) {
+                    priority = 2;
+                }
+            }
+            if (priority > bestPriority[0]) {
+                bestPriority[0] = priority;
+                best[0] = view;
+            }
+        }
+        // Fallback content-description match when tags differ across layouts/versions.
+        if (bestPriority[0] < 2 && view.getWidth() > 0 && view.getHeight() > 0
+                && (view instanceof ImageView || view.isClickable())) {
+            String desc = resolveKeyContentDescription(view);
+            if ((desc.contains("voice") || desc.contains("mic") || desc.contains("dictat") || desc.contains("rambl"))
+                    && isValidRightSideMicCandidate(view, screenW, loc)) {
+                bestPriority[0] = 1;
+                best[0] = view;
+            }
+        }
+        if (view instanceof ViewGroup group) {
+            for (int i = 0, c = group.getChildCount(); i < c; i++) {
+                scanForMicTrigger(group.getChildAt(i), screenW, loc, best, bestPriority);
+            }
+        }
+    }
+
+    private static View resolveSoftKeyAncestor(View view) {
+        View cur = view;
+        View bestClickable = view;
+        for (int depth = 0; depth < 5 && cur != null; depth++) {
+            String cls = cur.getClass().getName();
+            if (cls.endsWith(".SoftKeyView")) {
+                return cur;
+            }
+            if (cur.isClickable() || cur.hasOnClickListeners()) {
+                bestClickable = cur;
+            }
+            if (cur.getParent() instanceof View parent) {
+                cur = parent;
+            } else {
+                break;
+            }
+        }
+        return bestClickable;
+    }
+
+    private static boolean dispatchSyntheticTap(View inputView, View target) {
+        int[] inLoc = new int[2];
+        int[] tLoc = new int[2];
+        inputView.getLocationOnScreen(inLoc);
+        target.getLocationOnScreen(tLoc);
+        float cx = (tLoc[0] - inLoc[0]) + target.getWidth() * 0.5f;
+        float cy = (tLoc[1] - inLoc[1]) + target.getHeight() * 0.5f;
+        if (cx < 0f || cy < 0f || cx > inputView.getWidth() || cy > inputView.getHeight()) {
+            return false;
+        }
+        long downTime = SystemClock.uptimeMillis();
+        MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, cy, 0);
+        MotionEvent up = MotionEvent.obtain(downTime, downTime + 16L, MotionEvent.ACTION_UP, cx, cy, 0);
+        try {
+            boolean handledDown = inputView.dispatchTouchEvent(down);
+            boolean handledUp = inputView.dispatchTouchEvent(up);
+            return handledDown || handledUp;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            down.recycle();
+            up.recycle();
         }
     }
 
@@ -942,6 +1149,14 @@ public final class ColorOs17KeyboardRuntime {
                     applyGlassKey(v, CouiGlassKeyDrawable.ROLE_SPACE,
                             palette.spaceKeyFill, palette.modifierActivatedFill,
                             keyRadiusPx, keyLine, keyGlow, cfg.spacebarWaveformEnabled, palette, cfg.keyGapDp, density, state);
+                    if (v.getBackground() instanceof CouiGlassKeyDrawable spaceGlass) {
+                        spaceGlass.setWaveformAccentColor(palette.enterAccent);
+                    }
+                    SpacebarRamblerController.get().syncVoiceState(
+                            state.observedInputView,
+                            v,
+                            cfg.spacebarWaveformEnabled && isVoiceInputActive(state.observedInputView),
+                            cfg.enabled && cfg.spacebarWaveformEnabled);
                     styleKeyContent(v, true, lettersUppercase, cfg, keyTypeface,
                             palette.secondaryText, palette.secondaryText, density, state);
                     break;
@@ -1053,6 +1268,9 @@ public final class ColorOs17KeyboardRuntime {
                             keyTypeface, density, state);
                     break;
             }
+        }
+        if (!cfg.enabled || !cfg.spacebarWaveformEnabled) {
+            SpacebarRamblerController.get().reset();
         }
         return layoutChanged;
     }
@@ -2571,6 +2789,7 @@ public final class ColorOs17KeyboardRuntime {
 
     private static void restoreAllVisuals(SessionState state) {
         DampedSpringEngine.get().resetAll();
+        SpacebarRamblerController.get().reset();
         removeBarLayoutListener(state);
         state.blurController.clearAll();
 

@@ -16,9 +16,11 @@ public final class ColorOs17MotionRuntime {
     private ColorOs17MotionRuntime() {
     }
 
-    public static void onInputViewTouchEvent(View inputView, MotionEvent event) {
+    public static boolean onInputViewTouchEvent(View inputView, MotionEvent event) {
         try {
-            if (event == null) return;
+            if (event == null || SpacebarRamblerController.get().isDispatchingSynthetic()) {
+                return false;
+            }
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
                 DampedSpringEngine.get().updateLiveTouchScreenPos(event.getRawX(), event.getRawY());
@@ -26,7 +28,9 @@ public final class ColorOs17MotionRuntime {
                 // Guaranteed release of every pressed key & neighbor glow the instant touch ends
                 DampedSpringEngine.get().releaseAllPressed();
             }
+            return SpacebarRamblerController.get().onInputViewTouchEvent(inputView, event);
         } catch (Throwable ignored) {
+            return false;
         }
     }
 

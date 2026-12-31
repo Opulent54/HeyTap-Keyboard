@@ -232,8 +232,8 @@ public final class ColorOs17SettingsActivity extends Activity {
                 "Use colorful gradient pencil & sparkles icon on toolbar & menu",
                 cfg.writingToolsGradientEnabled, v -> saveBool(ColorOs17Prefs.KEY_WRITING_TOOLS_GRADIENT, v, false));
         addDivider(styleCard);
-        addSwitchRow(styleCard, "Spacebar waveform icon",
-                "Display the signature ColorOS 7-bar audio icon on spacebar",
+        addSwitchRow(styleCard, "Hold spacebar for Rambler",
+                "Hold spacebar to activate Rambler with live waveform; off hides the icon",
                 cfg.spacebarWaveformEnabled, v -> saveBool(ColorOs17Prefs.KEY_SPACEBAR_WAVEFORM, v, false));
         addDivider(styleCard);
         addSwitchRow(styleCard, "Hide top-row number hints",

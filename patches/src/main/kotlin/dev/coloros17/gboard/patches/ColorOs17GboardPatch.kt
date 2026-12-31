@@ -82,7 +82,7 @@ val colorOs17UiPatch = patch(
             accessFlags = AccessFlags.PUBLIC.value,
             registerCount = 3,
             superCall = { superType -> "invoke-super {p0, p1}, $superType->dispatchTouchEvent(Landroid/view/MotionEvent;)Z" },
-            hookInvocation = "invoke-static {p0, p1}, $MOTION_RUNTIME->onInputViewTouchEvent(Landroid/view/View;Landroid/view/MotionEvent;)V",
+            hookInvocation = "invoke-static {p0, p1}, $MOTION_RUNTIME->onInputViewTouchEvent(Landroid/view/View;Landroid/view/MotionEvent;)Z",
         )
 
         // 2. SoftKeyView touch & press hooks (120fps spring squeeze, AGSL fingertip spotlight, O-Haptics 490)
@@ -225,7 +225,24 @@ private fun hookOrAddBooleanOverride(
         it.name == methodName && it.returnType == "Z" && it.parameterTypes.map { p -> p.toString() } == parameterTypes
     }
     if (existing != null) {
-        existing.addInstructions(0, hookInvocation)
+        val impl = existing.implementation
+        val paramRegs = 1 + parameterTypes.sumOf { if (it == "J" || it == "D") 2 else 1 }
+        val localRegs = if (impl != null) impl.registerCount - paramRegs else 0
+        if (localRegs >= 1) {
+            existing.addInstructions(
+                0,
+                """
+                    $hookInvocation
+                    move-result v0
+                    if-eqz v0, :cond_pass_touch
+                    const/4 v0, 0x1
+                    return v0
+                    :cond_pass_touch
+                """.trimIndent(),
+            )
+        } else {
+            existing.addInstructions(0, hookInvocation)
+        }
         return
     }
 
@@ -233,6 +250,11 @@ private fun hookOrAddBooleanOverride(
         ?: error("Class ${targetClass.type} has no superclass")
     val body = """
         $hookInvocation
+        move-result v0
+        if-eqz v0, :cond_pass_touch
+        const/4 v0, 0x1
+        return v0
+        :cond_pass_touch
         ${superCall(superType)}
         move-result v0
         return v0
