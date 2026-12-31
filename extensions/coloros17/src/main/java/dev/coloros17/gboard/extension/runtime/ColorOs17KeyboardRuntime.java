@@ -73,6 +73,7 @@ public final class ColorOs17KeyboardRuntime {
     private static final WeakHashMap<View, SessionState> SESSIONS = new WeakHashMap<>();
     private static final WeakHashMap<View, ViewTreeObserver.OnGlobalLayoutListener> PANEL_HOOKS = new WeakHashMap<>();
     private static WeakReference<SessionState> activeSessionRef;
+    private static volatile WeakReference<Object> modeManagerRef;
 
     private ColorOs17KeyboardRuntime() {
     }
@@ -410,26 +411,94 @@ public final class ColorOs17KeyboardRuntime {
     }
 
     /**
-     * Locates Gboard's toolbar mic / Rambler button (avoiding the left-side Close/Cancel button)
-     * and dispatches a synthetic tap through InputView so Gboard's MotionEventHandler activates
-     * Rambler identically to tapping the mic icon.
+     * Captures Gboard's live {@code AccessoryInputModeManager} instance so Rambler can be
+     * toggled directly via {@code LAUNCH_JETSON_IME (-10217)} even when the toolbar mic button
+     * has been removed or unpinned.
+     */
+    public static void registerModeManager(Object modeManager) {
+        if (modeManager != null) {
+            modeManagerRef = new WeakReference<>(modeManager);
+        }
+    }
+
+    /**
+     * Rewritten at patch time to invoke the dispatcher getter on {@code AccessoryInputModeManager}
+     * (or its declaring superclass). Returns {@code null} when unpatched.
+     */
+    static Object getDispatcherFromModeManagerHost(Object modeManager) {
+        return null;
+    }
+
+    /**
+     * Rewritten at patch time to construct {@code KeyData(-10217, null, null, Integer.MAX_VALUE)},
+     * wrap it into an {@code Event} tagged with {@code VoiceImeUtils}'s sentinel source, and send
+     * it through Gboard's dispatcher. Returns {@code false} when unpatched.
+     */
+    static boolean dispatchLaunchJetsonHost(Object dispatcher) {
+        return false;
+    }
+
+    private static boolean dispatchDirectRamblerEvent() {
+        try {
+            WeakReference<Object> ref = modeManagerRef;
+            Object modeManager = ref != null ? ref.get() : null;
+            if (modeManager == null) {
+                return false;
+            }
+            Object dispatcher = getDispatcherFromModeManagerHost(modeManager);
+            if (dispatcher == null) {
+                return false;
+            }
+            return dispatchLaunchJetsonHost(dispatcher);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Activates or toggles Rambler / voice dictation when the spacebar is held:
+     * <ol>
+     *   <li>If a visible right-side toolbar mic button is present, taps it synthetically so both
+     *       Standard Voice and Rambler keep stock behavior.</li>
+     *   <li>Otherwise (e.g. mic removed from the toolbar), dispatches {@code LAUNCH_JETSON_IME
+     *       (-10217)} directly through Gboard's captured {@code AccessoryInputModeManager}
+     *       dispatcher.</li>
+     *   <li>As a last resort, invokes {@code performClick()} on a hidden/unpinned mic view inside
+     *       {@code InputView}.</li>
+     * </ol>
      */
     public static boolean triggerRamblerVoiceInput(View inputView) {
         if (inputView == null || !inputView.isAttachedToWindow()) return false;
         SessionState state = SESSIONS.get(inputView);
         View target = findMicTriggerTarget(inputView, state);
-        if (target == null || !target.isAttachedToWindow() || target.getVisibility() != View.VISIBLE) {
-            return false;
+        if (target != null && target.isAttachedToWindow() && target.getVisibility() == View.VISIBLE) {
+            View tapTarget = resolveSoftKeyAncestor(target);
+            if (dispatchSyntheticTap(inputView, tapTarget)) {
+                return true;
+            }
+            try {
+                if (tapTarget.performClick()) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
         }
-        View tapTarget = resolveSoftKeyAncestor(target);
-        if (dispatchSyntheticTap(inputView, tapTarget)) {
+
+        // Toolbar mic is absent/unpinned or tap failed — dispatch Rambler directly.
+        if (dispatchDirectRamblerEvent()) {
             return true;
         }
-        try {
-            return tapTarget.performClick();
-        } catch (Throwable ignored) {
-            return false;
+
+        // Last-resort fallback: trigger a hidden/unpinned mic view if one exists in the hierarchy.
+        View hiddenTarget = findHiddenMicTriggerTarget(inputView);
+        if (hiddenTarget != null) {
+            View clickTarget = resolveSoftKeyAncestor(hiddenTarget);
+            try {
+                return clickTarget.performClick();
+            } catch (Throwable ignored) {
+            }
         }
+        return false;
     }
 
     private static View findMicTriggerTarget(View inputView, SessionState state) {
@@ -449,6 +518,43 @@ public final class ColorOs17KeyboardRuntime {
         int[] bestPriority = new int[]{-1};
         scanForMicTrigger(inputView, screenW, loc, best, bestPriority);
         return best[0];
+    }
+
+    private static View findHiddenMicTriggerTarget(View inputView) {
+        View[] best = new View[1];
+        int[] bestPriority = new int[]{-1};
+        scanForHiddenMicTrigger(inputView, best, bestPriority);
+        return best[0];
+    }
+
+    private static void scanForHiddenMicTrigger(View view, View[] best, int[] bestPriority) {
+        if (view == null) return;
+        Object rawTag = view.getTag();
+        String tag = rawTag instanceof String s ? s : "";
+        if (!tag.isEmpty()) {
+            String desc = resolveKeyContentDescription(view);
+            boolean isClose = desc.contains("close") || desc.contains("cancel") || desc.contains("dismiss");
+            if (!isClose) {
+                int priority = -1;
+                if (tag.contains(".icon.for-header-icon.for-mic")) {
+                    priority = 4;
+                } else if (tag.contains(".background-icon.for-sticky-mic")
+                        || tag.contains(".voice-active-mic-circle")) {
+                    priority = 3;
+                } else if (tag.contains(".background-icon.for-mic")) {
+                    priority = 2;
+                }
+                if (priority > bestPriority[0]) {
+                    bestPriority[0] = priority;
+                    best[0] = view;
+                }
+            }
+        }
+        if (view instanceof ViewGroup group) {
+            for (int i = 0, c = group.getChildCount(); i < c; i++) {
+                scanForHiddenMicTrigger(group.getChildAt(i), best, bestPriority);
+            }
+        }
     }
 
     private static boolean isValidRightSideMicCandidate(View v, int screenW, int[] loc) {

@@ -1,14 +1,29 @@
 package dev.coloros17.gboard.patches
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.patch.classDefByOrNull
 import app.morphe.patcher.patch.mutableClassDefBy
+import app.morphe.patcher.patch.mutableClassDefByOrNull
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
+import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod.Companion.toMutable
 import com.android.tools.smali.dexlib2.AccessFlags
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation
+import com.android.tools.smali.dexlib2.iface.ClassDef
+import com.android.tools.smali.dexlib2.iface.Method
+import com.android.tools.smali.dexlib2.iface.instruction.Instruction
+import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
+import java.util.logging.Logger
 
 private const val INPUT_VIEW_CLASS =
     "Lcom/google/android/libraries/inputmethod/inputview/InputView;"
@@ -29,6 +44,15 @@ private const val MOTION_RUNTIME =
     "Ldev/coloros17/gboard/extension/motion/ColorOs17MotionRuntime;"
 private const val POPUP_RUNTIME =
     "Ldev/coloros17/gboard/extension/motion/ColorOs17PopupRuntime;"
+
+private const val LAUNCH_JETSON_IME_KEYCODE = -10217
+private const val VOICE_IME_UTILS_MARKER =
+    "com/google/android/apps/inputmethod/libs/voiceime/VoiceImeUtils"
+private const val ACCESSORY_MODE_MANAGER_MARKER =
+    "com/google/android/libraries/inputmethod/accessory/AccessoryInputModeManager"
+private const val UNDO_CHIP_MARKER =
+    "latestUndoRange is null, cannot prepare chip."
+private val PATCH_LOGGER: Logger = Logger.getLogger("ColorOs17GboardPatch")
 
 @Suppress("unused")
 val colorOs17UiPatch = patch(
@@ -155,6 +179,15 @@ val colorOs17UiPatch = patch(
             hookInvocation = "invoke-static {p0, p2}, $KEYBOARD_RUNTIME->onAccessPointsPanelVisibilityChanged(Landroid/view/View;I)V",
             hookBeforeSuper = false,
         )
+
+        // 5. Optional direct LAUNCH_JETSON_IME (-10217) bridge so hold-spacebar triggers Rambler
+        // even when the mic button has been removed from the toolbar. Never fail patching if a
+        // future Gboard version changes these internal markers.
+        try {
+            installDirectRamblerBridge()
+        } catch (t: Throwable) {
+            PATCH_LOGGER.warning("Direct Rambler bridge skipped: ${t.message}")
+        }
     }
 }
 
@@ -279,3 +312,248 @@ private fun hookOrAddBooleanOverride(
     method.addInstructions(0, body)
     targetClass.methods.add(method)
 }
+
+private data class RamblerDispatchTypes(
+    val keyDataType: String,
+    val keyDataCtorRef: String,
+    val eventFactoryRef: String,
+    val eventSourceFieldRef: String,
+    val sentinelFieldRef: String,
+    val dispatcherType: String,
+    val dispatcherSendRef: String,
+)
+
+private fun installDirectRamblerBridge() {
+    val types = discoverRamblerDispatchTypes()
+
+    val modeMgrDef = classDefByOrNull { cls ->
+        cls.containsStringLiteral(ACCESSORY_MODE_MANAGER_MARKER) &&
+            cls.methods.any { m -> isStartInputViewSignature(m) }
+    } ?: error("AccessoryInputModeManager not found")
+    val modeMgrClass = mutableClassDefBy(modeMgrDef)
+    val startInputMethod = modeMgrClass.methods.firstOrNull { m -> isStartInputViewSignature(m) }
+        ?: error("onStartInputView not found on ${modeMgrClass.type}")
+
+    val (dispatcherOwnerType, dispatcherGetterRef) = findDispatcherGetter(modeMgrClass, types.dispatcherType)
+
+    val runtimeClass = mutableClassDefBy(KEYBOARD_RUNTIME)
+    val getterBridge = runtimeClass.methods.firstOrNull {
+        it.name == "getDispatcherFromModeManagerHost" && it.parameterTypes.size == 1
+    } ?: error("getDispatcherFromModeManagerHost stub not found on $KEYBOARD_RUNTIME")
+    val dispatchBridge = runtimeClass.methods.firstOrNull {
+        it.name == "dispatchLaunchJetsonHost" && it.parameterTypes.size == 1
+    } ?: error("dispatchLaunchJetsonHost stub not found on $KEYBOARD_RUNTIME")
+
+    // Only mutate bytecode after all discovery and stub checks succeed.
+    replaceMethodBody(
+        owner = runtimeClass,
+        method = getterBridge,
+        registerCount = 2,
+        smali = """
+            check-cast p0, $dispatcherOwnerType
+            invoke-virtual {p0}, $dispatcherGetterRef
+            move-result-object v0
+            return-object v0
+        """.trimIndent(),
+    )
+    replaceMethodBody(
+        owner = runtimeClass,
+        method = dispatchBridge,
+        registerCount = 6,
+        smali = """
+            check-cast p0, ${types.dispatcherType}
+            new-instance v0, ${types.keyDataType}
+            const/16 v1, $LAUNCH_JETSON_IME_KEYCODE
+            const/4 v2, 0x0
+            const/4 v3, 0x0
+            const v4, 0x7fffffff
+            invoke-direct {v0, v1, v2, v3, v4}, ${types.keyDataCtorRef}
+            invoke-static {v0}, ${types.eventFactoryRef}
+            move-result-object v0
+            sget-object v1, ${types.sentinelFieldRef}
+            iput-object v1, v0, ${types.eventSourceFieldRef}
+            invoke-interface {p0, v0}, ${types.dispatcherSendRef}
+            const/4 v0, 0x1
+            return v0
+        """.trimIndent(),
+    )
+    // Only reads p0 (zero scratch registers required).
+    startInputMethod.addInstructions(
+        0,
+        "invoke-static {p0}, $KEYBOARD_RUNTIME->registerModeManager(Ljava/lang/Object;)V",
+    )
+}
+
+private fun isStartInputViewSignature(m: Method): Boolean =
+    !AccessFlags.STATIC.isSet(m.accessFlags) &&
+        m.returnType == "Z" &&
+        m.parameterTypes.size == 5 &&
+        m.parameterTypes[1].toString() == "Landroid/view/inputmethod/EditorInfo;" &&
+        m.parameterTypes[2].toString() == "Z" &&
+        m.parameterTypes[3].toString() == "Ljava/util/Map;"
+
+private fun discoverRamblerDispatchTypes(): RamblerDispatchTypes {
+    val voiceImeUtilsDef = classDefByOrNull { it.containsStringLiteral(VOICE_IME_UTILS_MARKER) }
+        ?: error("VoiceImeUtils not found")
+    val voiceImeUtilsClass = mutableClassDefBy(voiceImeUtilsDef)
+    val clinit = voiceImeUtilsClass.methods.firstOrNull { it.name == "<clinit>" }
+        ?: error("VoiceImeUtils.<clinit> not found")
+    val clinitInsns = clinit.implementation?.instructions?.toList()
+        ?: error("VoiceImeUtils.<clinit> has no implementation")
+
+    val launchConstIdx = clinitInsns.indexOfFirst {
+        (it as? NarrowLiteralInstruction)?.narrowLiteral == LAUNCH_JETSON_IME_KEYCODE
+    }
+    check(launchConstIdx >= 0) {
+        "LAUNCH_JETSON_IME ($LAUNCH_JETSON_IME_KEYCODE) not found in ${voiceImeUtilsClass.type}.<clinit>"
+    }
+
+    val keyDataNewIdx = (launchConstIdx - 1 downTo maxOf(0, launchConstIdx - 4)).firstOrNull {
+        clinitInsns[it].opcode == Opcode.NEW_INSTANCE
+    } ?: error("KeyData NEW_INSTANCE not found in ${voiceImeUtilsClass.type}.<clinit>")
+    val keyDataType = ((clinitInsns[keyDataNewIdx] as ReferenceInstruction).reference as TypeReference).type
+
+    val keyDataCtorRef = (launchConstIdx + 1 until minOf(clinitInsns.size, launchConstIdx + 10))
+        .firstNotNullOfOrNull { idx ->
+            val ref = clinitInsns[idx].methodRefOrNull()
+            if (clinitInsns[idx].opcode == Opcode.INVOKE_DIRECT &&
+                ref != null &&
+                ref.definingClass == keyDataType &&
+                ref.name == "<init>" &&
+                ref.parameterTypes.size == 4
+            ) {
+                ref.toString()
+            } else {
+                null
+            }
+        } ?: error("KeyData 4-arg <init> not found in ${voiceImeUtilsClass.type}.<clinit>")
+
+    val sentinelFields = clinitInsns.mapNotNull { it.fieldRefOrNull() }.filter {
+        it.definingClass == voiceImeUtilsClass.type && it.type == "Ljava/lang/Object;"
+    }.distinct()
+    check(sentinelFields.size == 1) {
+        "Expected single Object sentinel field on ${voiceImeUtilsClass.type}, found ${sentinelFields.size}"
+    }
+    val sentinelFieldRef = sentinelFields.single().toString()
+
+    val chipConsumerDef = classDefByOrNull { it.containsStringLiteral(UNDO_CHIP_MARKER) }
+        ?: error("Undo chip consumer not found")
+    val chipConsumerClass = mutableClassDefBy(chipConsumerDef)
+    val acceptMethod = chipConsumerClass.methods.firstOrNull { it.containsStringLiteral(UNDO_CHIP_MARKER) }
+        ?: error("Undo chip accept method not found")
+    val acceptInsns = acceptMethod.implementation?.instructions?.toList()
+        ?: error("Undo chip accept method has no implementation")
+
+    val eventFactoryRef = acceptInsns.firstNotNullOfOrNull { insn ->
+        val ref = insn.methodRefOrNull()
+        if (insn.opcode == Opcode.INVOKE_STATIC &&
+            ref != null &&
+            ref.parameterTypes.map { p -> p.toString() } == listOf(keyDataType) &&
+            ref.returnType != "V"
+        ) {
+            ref
+        } else {
+            null
+        }
+    } ?: error("Event factory (KeyData)->Event not found")
+    val eventType = eventFactoryRef.returnType
+
+    val dispatcherSendRef = acceptInsns.firstNotNullOfOrNull { insn ->
+        val ref = insn.methodRefOrNull()
+        if (insn.opcode == Opcode.INVOKE_INTERFACE &&
+            ref != null &&
+            ref.parameterTypes.map { p -> p.toString() } == listOf(eventType) &&
+            ref.returnType == "V"
+        ) {
+            ref
+        } else {
+            null
+        }
+    } ?: error("Dispatcher send (Event)->V not found")
+    val dispatcherType = dispatcherSendRef.definingClass
+
+    val eventClass = mutableClassDefBy(eventType)
+    val objectFields = eventClass.instanceFields.filter { it.type == "Ljava/lang/Object;" }
+    check(objectFields.size == 1) {
+        "Expected single Object source field on $eventType, found ${objectFields.size}"
+    }
+    val eventSourceFieldRef = "$eventType->${objectFields.single().name}:Ljava/lang/Object;"
+
+    return RamblerDispatchTypes(
+        keyDataType = keyDataType,
+        keyDataCtorRef = keyDataCtorRef,
+        eventFactoryRef = eventFactoryRef.toString(),
+        eventSourceFieldRef = eventSourceFieldRef,
+        sentinelFieldRef = sentinelFieldRef,
+        dispatcherType = dispatcherType,
+        dispatcherSendRef = dispatcherSendRef.toString(),
+    )
+}
+
+private fun findDispatcherGetter(
+    startClass: MutableClass,
+    dispatcherType: String,
+): Pair<String, String> {
+    var curType: String? = startClass.type
+    val visited = mutableSetOf<String>()
+    while (curType != null && visited.add(curType)) {
+        val curClass = mutableClassDefByOrNull(curType) ?: break
+        val getter = curClass.methods.firstOrNull { m ->
+            !AccessFlags.STATIC.isSet(m.accessFlags) &&
+                m.returnType == dispatcherType &&
+                m.parameterTypes.isEmpty()
+        }
+        if (getter != null) {
+            return curType to "$curType->${getter.name}()$dispatcherType"
+        }
+        curType = curClass.superclass
+    }
+    error("$dispatcherType getter not found on ${startClass.type} hierarchy")
+}
+
+private fun replaceMethodBody(
+    owner: MutableClass,
+    method: MutableMethod,
+    registerCount: Int,
+    smali: String,
+) {
+    val replacement = MutableMethod(
+        ImmutableMethod(
+            method.definingClass,
+            method.name,
+            method.parameters,
+            method.returnType,
+            method.accessFlags,
+            method.annotations,
+            method.hiddenApiRestrictions,
+            MutableMethodImplementation(registerCount),
+        ),
+    )
+    replacement.addInstructions(0, smali)
+    val targetSet = when {
+        owner.directMethods.contains(method) -> owner.directMethods
+        owner.virtualMethods.contains(method) -> owner.virtualMethods
+        else -> error("Method ${method.definingClass}->${method.name} not found on ${owner.type}")
+    }
+    targetSet.remove(method)
+    targetSet.add(replacement)
+}
+
+private fun Instruction.stringLiteralOrNull(): String? =
+    if (opcode == Opcode.CONST_STRING || opcode == Opcode.CONST_STRING_JUMBO) {
+        ((this as? ReferenceInstruction)?.reference as? StringReference)?.string
+    } else {
+        null
+    }
+
+private fun Instruction.methodRefOrNull(): MethodReference? =
+    (this as? ReferenceInstruction)?.reference as? MethodReference
+
+private fun Instruction.fieldRefOrNull(): FieldReference? =
+    (this as? ReferenceInstruction)?.reference as? FieldReference
+
+private fun Method.containsStringLiteral(value: String): Boolean =
+    implementation?.instructions?.any { it.stringLiteralOrNull() == value } == true
+
+private fun ClassDef.containsStringLiteral(value: String): Boolean =
+    methods.any { it.containsStringLiteral(value) }
