@@ -413,54 +413,56 @@ public final class CouiGlassKeyDrawable extends Drawable {
         }
     }
 
+    private static final float[] WAVEFORM_ENVELOPE = {0.42f, 0.78f, 1.00f, 0.88f, 0.72f, 0.78f, 0.42f};
+
     private void drawSpacebarWaveform(Canvas canvas, int w, int h, float effRadius) {
         float active = waveformActiveProgress;
 
-        // 1. Borderless blurred aurora morph (7 glowing nodes melting into drifting color clouds).
+        // 1. Subtle, borderless, drifting blurred aurora color clouds around the waveform.
         if (active > 0.004f) {
             ensureClipPath(w, h, effRadius);
             CouiBreenoWaveShader.drawBreenoWave(
                     canvas, clipPath, w, h, effRadius, density, active, waveformPhase, dark);
         }
 
-        // 2. Resting 7-bar ColorOS icon begins animating, widens & spreads in lockstep with the shader nodes.
-        float fadeOut = 1f - smoothStep(0f, 0.52f, active);
-        if (fadeOut <= 0.005f) {
-            return;
-        }
-        float inv = 1f - Math.max(0f, Math.min(1f, active));
-        float ease = 1f - inv * inv * inv;
+        // 2. Original 7-bar ColorOS waveform stays crisp and animates organically while Rambler is active.
         int idleColor = dark ? 0xDEFFFFFF : 0xB8000000;
-        int idleAlpha = Math.round(Color.alpha(idleColor) * fadeOut);
-        waveformPaint.setColor((idleAlpha << 24) | (idleColor & 0x00FFFFFF));
+        int activeColor = dark ? 0xFFFFFFFF : 0xE611131A;
+        int barColor = active > 0.004f ? blendColors(idleColor, activeColor, active) : idleColor;
+        waveformPaint.setColor(barColor);
 
-        float baseBarW = Math.max(2f, 2.15f * density);
-        float barW = baseBarW * (1f + 1.15f * ease);
-        float spread = 1f + 2.1f * ease * ease;
-        float step = 4.05f * density * spread;
+        float barW = Math.max(2f, 2.15f * density);
+        float step = 4.05f * density * (1f + 0.14f * active);
         float maxStaticH = Math.min(h * 0.52f, 17.5f * density);
+        float maxAnimH = Math.min(h * 0.58f, 20.5f * density);
         float totalW = step * (WAVEFORM_RATIOS.length - 1);
         float startX = (w - totalW) * 0.5f;
         float cy = h * 0.5f;
         float capR = barW * 0.5f;
 
         for (int i = 0; i < WAVEFORM_RATIOS.length; i++) {
-            float idleH = Math.max(baseBarW, maxStaticH * WAVEFORM_RATIOS[i]);
-            float animBoost = 1f;
+            float idleH = Math.max(barW, maxStaticH * WAVEFORM_RATIOS[i]);
+            float bh = idleH;
             if (active > 0.004f) {
-                float wave = 0.72f + 0.55f * (0.5f + 0.5f * (float) Math.sin(waveformPhase * 2.0f + i * 0.9f));
-                animBoost = 1f + (wave - 1f) * Math.min(1f, active * 2.2f);
+                float w1 = (float) Math.sin(waveformPhase * 1.75f + i * 0.90f);
+                float w2 = (float) Math.sin(waveformPhase * 2.55f - i * 1.32f + 0.55f);
+                float energy = 0.24f + 0.76f * (0.5f + 0.30f * w1 + 0.20f * w2);
+                float animH = Math.max(barW * 1.15f, maxAnimH * WAVEFORM_ENVELOPE[i] * energy);
+                bh = idleH + (animH - idleH) * active;
             }
-            float bh = Math.max(barW, idleH * animBoost);
             float cx = startX + i * step;
             waveBarRect.set(cx - capR, cy - bh * 0.5f, cx + capR, cy + bh * 0.5f);
             canvas.drawRoundRect(waveBarRect, capR, capR, waveformPaint);
         }
     }
 
-    private static float smoothStep(float edge0, float edge1, float x) {
-        float t = Math.max(0f, Math.min(1f, (x - edge0) / (edge1 - edge0)));
-        return t * t * (3f - 2f * t);
+    private static int blendColors(int c1, int c2, float t) {
+        float inv = 1f - t;
+        int a = Math.round(Color.alpha(c1) * inv + Color.alpha(c2) * t);
+        int r = Math.round(Color.red(c1) * inv + Color.red(c2) * t);
+        int g = Math.round(Color.green(c1) * inv + Color.green(c2) * t);
+        int b = Math.round(Color.blue(c1) * inv + Color.blue(c2) * t);
+        return Color.argb(a, r, g, b);
     }
 
     private void ensureClipPath(int w, int h, float r) {

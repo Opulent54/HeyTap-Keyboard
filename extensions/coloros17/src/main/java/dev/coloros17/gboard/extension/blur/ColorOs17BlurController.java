@@ -82,6 +82,10 @@ public final class ColorOs17BlurController {
     private boolean coexistingWithExternalBlur;
     private boolean firstCommitScheduled;
 
+    @SuppressWarnings("deprecation")
+    private static final int EDGE_FLAGS = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+
     // Saved IME window navigation bar state for clean restore when disabled
     private Window styledWindow;
     private int originalNavBarColor;
@@ -89,11 +93,16 @@ public final class ColorOs17BlurController {
     private boolean hasOriginalNavBarDivider;
     private boolean originalDrawsSystemBarBgs;
     private boolean hasOriginalDrawsSystemBarBgs;
+    private boolean originalTranslucentNav;
+    private boolean hasOriginalTranslucentNav;
     private boolean originalNavBarContrastEnforced;
     private boolean hasOriginalNavBarContrast;
     private int originalSystemBarsAppearance;
     private boolean hasOriginalAppearance;
     private int originalSystemUiVisibility;
+    private int addedEdgeFlags;
+    private View originalNavBarBgView;
+    private Drawable originalNavBarBgDrawable;
     private int appliedNavBarColor;
     private boolean appliedLightNavIcons;
 
@@ -172,15 +181,26 @@ public final class ColorOs17BlurController {
             float bottomRadius = isDocked ? 0f : topRadius;
 
             if (wantNav) {
-                View targetHost = inputView;
-                int stripTop = resolveDockedNavStripTop(inputView, keyboardRoot, density);
-                if (stripTop < 0 && window != null) {
+                View targetHost = null;
+                int stripTop = -1;
+                int inputBelow = 0;
+                int inputTop = resolveDockedNavStripTop(inputView, keyboardRoot, density);
+                if (inputTop >= 0 && inputView != null) {
+                    inputBelow = inputView.getHeight() - inputTop;
+                    targetHost = inputView;
+                    stripTop = inputTop;
+                }
+                if (window != null) {
                     View decor = window.peekDecorView();
-                    if (decor != null && decor.isAttachedToWindow() && isTransparentOrNull(decor.getBackground())) {
-                        int decorStripTop = resolveDockedNavStripTop(decor, keyboardRoot, density);
-                        if (decorStripTop >= 0) {
-                            targetHost = decor;
-                            stripTop = decorStripTop;
+                    if (decor != null && decor.isAttachedToWindow()) {
+                        int decorTop = resolveDockedNavStripTop(decor, keyboardRoot, density);
+                        if (decorTop >= 0) {
+                            int decorBelow = decor.getHeight() - decorTop;
+                            // Prefer DecorView on Android 14 when it extends farther below keyboardRoot than InputView.
+                            if (decorBelow > inputBelow || targetHost == null) {
+                                targetHost = decor;
+                                stripTop = decorTop;
+                            }
                         }
                     }
                 }
@@ -191,11 +211,15 @@ public final class ColorOs17BlurController {
                     clearNavigationStrip();
                     navStripJoined = false;
                 }
+                boolean stripOwnsGlass = navStripJoined
+                        && navStripDrawable != null
+                        && (navStripDrawable.hasBlur() || !wantBlur);
                 if (window != null) {
                     applyWindowNavBarStyle(
                             window,
-                            navStripJoined ? Color.TRANSPARENT : palette.panelFill,
-                            !palette.dark);
+                            stripOwnsGlass ? Color.TRANSPARENT : palette.panelFill,
+                            !palette.dark,
+                            true);
                 }
             } else {
                 clearNavigationStrip();
@@ -220,6 +244,7 @@ public final class ColorOs17BlurController {
      * Returns {@code false} if the bottom navigation strip geometry, host background, or IME window
      * navigation bar styling has drifted since the last {@link #apply} call.
      */
+    @SuppressWarnings("deprecation")
     public boolean isNavStateCurrent(
             View inputView,
             View keyboardRoot,
@@ -239,23 +264,47 @@ public final class ColorOs17BlurController {
             if (styledWindow != window) return false;
             try {
                 if (window.getNavigationBarColor() != appliedNavBarColor) return false;
+                WindowManager.LayoutParams attrs = window.getAttributes();
+                if (attrs != null && (attrs.flags & WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION) != 0) {
+                    return false;
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                         && window.isNavigationBarContrastEnforced()) {
                     return false;
+                }
+                if (Build.VERSION.SDK_INT < 36) {
+                    View decor = window.peekDecorView();
+                    if (decor != null && (decor.getSystemUiVisibility() & EDGE_FLAGS) != EDGE_FLAGS) {
+                        return false;
+                    }
+                }
+                if (originalNavBarBgView != null && originalNavBarBgView.isAttachedToWindow()) {
+                    Drawable navBg = originalNavBarBgView.getBackground();
+                    if (!isTransparentOrNull(navBg)) return false;
                 }
             } catch (Throwable ignored) {
             }
         }
 
-        View expectedHost = inputView;
-        int expectedTop = resolveDockedNavStripTop(inputView, keyboardRoot, density);
-        if (expectedTop < 0 && window != null) {
+        View expectedHost = null;
+        int expectedTop = -1;
+        int inputBelow = 0;
+        int inputTop = resolveDockedNavStripTop(inputView, keyboardRoot, density);
+        if (inputTop >= 0) {
+            inputBelow = inputView.getHeight() - inputTop;
+            expectedHost = inputView;
+            expectedTop = inputTop;
+        }
+        if (window != null) {
             View decor = window.peekDecorView();
             if (decor != null && decor.isAttachedToWindow()) {
                 int decorTop = resolveDockedNavStripTop(decor, keyboardRoot, density);
-                if (decorTop >= 0 && (decor == navHostView || isTransparentOrNull(decor.getBackground()))) {
-                    expectedHost = decor;
-                    expectedTop = decorTop;
+                if (decorTop >= 0) {
+                    int decorBelow = decor.getHeight() - decorTop;
+                    if (decorBelow > inputBelow || expectedHost == null) {
+                        expectedHost = decor;
+                        expectedTop = decorTop;
+                    }
                 }
             }
         }
@@ -543,7 +592,8 @@ public final class ColorOs17BlurController {
     }
 
     @SuppressWarnings("deprecation")
-    private void applyWindowNavBarStyle(Window window, int navBarColor, boolean lightNavIcons) {
+    private void applyWindowNavBarStyle(
+            Window window, int navBarColor, boolean lightNavIcons, boolean enableEdgeToEdge) {
         try {
             if (styledWindow != window) {
                 restoreWindowNavBarState();
@@ -554,6 +604,9 @@ public final class ColorOs17BlurController {
                     originalDrawsSystemBarBgs =
                             (attrs.flags & WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS) != 0;
                     hasOriginalDrawsSystemBarBgs = true;
+                    originalTranslucentNav =
+                            (attrs.flags & WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION) != 0;
+                    hasOriginalTranslucentNav = true;
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     originalNavBarDividerColor = window.getNavigationBarDividerColor();
@@ -576,6 +629,7 @@ public final class ColorOs17BlurController {
                     }
                 }
             }
+            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             if (window.getNavigationBarColor() != navBarColor) {
                 window.setNavigationBarColor(navBarColor);
@@ -592,6 +646,16 @@ public final class ColorOs17BlurController {
             appliedLightNavIcons = lightNavIcons;
             View decor = window.peekDecorView();
             if (decor != null) {
+                // On Android < 16 (including Android 14), layout-hide-navigation lets the IME
+                // window draw its blurred strip behind the dismiss/switcher navigation bar.
+                if (enableEdgeToEdge && Build.VERSION.SDK_INT < 36) {
+                    int vis = decor.getSystemUiVisibility();
+                    int missing = EDGE_FLAGS & ~vis;
+                    if (missing != 0) {
+                        addedEdgeFlags |= missing;
+                        decor.setSystemUiVisibility(vis | EDGE_FLAGS);
+                    }
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     android.view.WindowInsetsController ctrl = decor.getWindowInsetsController();
                     if (ctrl != null) {
@@ -606,17 +670,46 @@ public final class ColorOs17BlurController {
                         decor.setSystemUiVisibility(next);
                     }
                 }
+                // Clear Android's default navigationBarBackground scrim when our blurred strip owns the area.
+                View navBgView = decor.findViewById(android.R.id.navigationBarBackground);
+                if (navBarColor == Color.TRANSPARENT && navBgView != null) {
+                    if (originalNavBarBgView != navBgView) {
+                        restoreNavBarBgView();
+                        originalNavBarBgView = navBgView;
+                        originalNavBarBgDrawable = navBgView.getBackground();
+                    }
+                    if (!isTransparentOrNull(navBgView.getBackground())) {
+                        navBgView.setBackgroundColor(Color.TRANSPARENT);
+                    }
+                } else {
+                    restoreNavBarBgView();
+                }
             }
         } catch (Throwable ignored) {
         }
     }
 
+    private void restoreNavBarBgView() {
+        if (originalNavBarBgView != null) {
+            try {
+                originalNavBarBgView.setBackground(originalNavBarBgDrawable);
+            } catch (Throwable ignored) {
+            }
+            originalNavBarBgView = null;
+            originalNavBarBgDrawable = null;
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private void restoreWindowNavBarState() {
+        restoreNavBarBgView();
         Window window = styledWindow;
         if (window == null) return;
         try {
             window.setNavigationBarColor(originalNavBarColor);
+            if (hasOriginalTranslucentNav && originalTranslucentNav) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            }
             if (hasOriginalDrawsSystemBarBgs && !originalDrawsSystemBarBgs) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             }
@@ -628,6 +721,9 @@ public final class ColorOs17BlurController {
             }
             View decor = window.peekDecorView();
             if (decor != null) {
+                if (addedEdgeFlags != 0) {
+                    decor.setSystemUiVisibility(decor.getSystemUiVisibility() & ~addedEdgeFlags);
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasOriginalAppearance) {
                     android.view.WindowInsetsController ctrl = decor.getWindowInsetsController();
                     if (ctrl != null) {
@@ -642,9 +738,11 @@ public final class ColorOs17BlurController {
         }
         styledWindow = null;
         hasOriginalDrawsSystemBarBgs = false;
+        hasOriginalTranslucentNav = false;
         hasOriginalNavBarDivider = false;
         hasOriginalNavBarContrast = false;
         hasOriginalAppearance = false;
+        addedEdgeFlags = 0;
         appliedNavBarColor = 0;
         appliedLightNavIcons = false;
     }

@@ -9,14 +9,15 @@ import android.graphics.drawable.Drawable;
 
 /**
  * Background drawable that renders a seamless blurred + tinted strip strictly across the bottom
- * region {@code [0, stripTop, width, height]} of InputView (or DecorView), leaving everything
+ * region {@code [0, stripTop, width, height]} of InputView or DecorView, leaving everything
  * above the keyboard completely untouched and transparent.
  *
- * <p>Attaching via {@code View.setBackground(...)} keeps the strip behind all child views (such
- * as the dismiss chevron and keyboard switcher) and registers {@code BackgroundBlurDrawable}
- * through Android's standard View background RenderNode pipeline instead of {@code ViewOverlay}.
+ * <p>Implements {@link Drawable.Callback} so Android 12-14 {@code BackgroundBlurDrawable}
+ * invalidations propagate properly to {@code ViewRootImpl}, and avoids wrapping
+ * {@code blurLayer.draw(canvas)} in an extra {@code clipRect} so {@code RenderNode} blur regions
+ * stay registered cleanly across IME resizes and layout passes.
  */
-public final class BottomStripBlurDrawable extends Drawable {
+public final class BottomStripBlurDrawable extends Drawable implements Drawable.Callback {
     private final Drawable originalBackground;
     private final Drawable blurLayer;
     private final ColorDrawable tintLayer;
@@ -31,6 +32,15 @@ public final class BottomStripBlurDrawable extends Drawable {
         this.originalBackground = originalBackground;
         this.blurLayer = blurLayer;
         this.tintLayer = tintLayer;
+        if (this.originalBackground != null) {
+            this.originalBackground.setCallback(this);
+        }
+        if (this.blurLayer != null) {
+            this.blurLayer.setCallback(this);
+        }
+        if (this.tintLayer != null) {
+            this.tintLayer.setCallback(this);
+        }
     }
 
     public Drawable getOriginalBackground() {
@@ -66,6 +76,7 @@ public final class BottomStripBlurDrawable extends Drawable {
         stripBounds.set(0, clampedTop, width, height);
         if (blurLayer != null) {
             blurLayer.setBounds(stripBounds);
+            blurLayer.setVisible(true, false);
         }
         if (tintLayer != null) {
             tintLayer.setColor(tintColor);
@@ -99,22 +110,22 @@ public final class BottomStripBlurDrawable extends Drawable {
         if (stripBounds.isEmpty() || stripBounds.bottom <= stripBounds.top) {
             return;
         }
-        int saved = canvas.save();
-        try {
-            canvas.clipRect(stripBounds);
-            if (blurLayer != null && !blurFailed && canvas.isHardwareAccelerated()) {
-                try {
-                    blurLayer.draw(canvas);
-                } catch (Throwable ignored) {
-                    // Fail locally to the tint layer without poisoning global panel blur.
-                    blurFailed = true;
-                }
+        if (blurLayer != null && !blurFailed && canvas.isHardwareAccelerated()) {
+            try {
+                blurLayer.draw(canvas);
+            } catch (Throwable ignored) {
+                // Fail locally to the tint layer without poisoning global panel blur.
+                blurFailed = true;
             }
-            if (tintLayer != null) {
+        }
+        if (tintLayer != null) {
+            int saved = canvas.save();
+            try {
+                canvas.clipRect(stripBounds);
                 tintLayer.draw(canvas);
+            } finally {
+                canvas.restoreToCount(saved);
             }
-        } finally {
-            canvas.restoreToCount(saved);
         }
     }
 
@@ -153,5 +164,20 @@ public final class BottomStripBlurDrawable extends Drawable {
     @SuppressWarnings("deprecation")
     public int getOpacity() {
         return PixelFormat.TRANSLUCENT;
+    }
+
+    @Override
+    public void invalidateDrawable(Drawable who) {
+        invalidateSelf();
+    }
+
+    @Override
+    public void scheduleDrawable(Drawable who, Runnable what, long when) {
+        scheduleSelf(what, when);
+    }
+
+    @Override
+    public void unscheduleDrawable(Drawable who, Runnable what) {
+        unscheduleSelf(what);
     }
 }
