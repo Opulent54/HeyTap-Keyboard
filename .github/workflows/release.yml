@@ -193,13 +193,14 @@ jobs:
           RELEASE_VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           set -euo pipefail
-          our_mpp="$(ls -t patches/build/libs/*.mpp | head -n 1)"
+          our_mpp="$(ls -t patches/build/libs/*.mpp | grep -v -e '-javadoc\.mpp$' -e '-sources\.mpp$' | head -n 1)"
           out_apk="build/gboard-coloros17-${RELEASE_VERSION}.apk"
 
           java -jar tools/morphe-desktop.jar patch \
             -p tools/gboard-patches.mpp \
               -d "Frosted Glass" \
               -d "Rounded Keyboard Panel" \
+              -d "FTP Server" \
               -e "Package Rename" \
                 -O "package_name=${PACKAGE_NAME}" \
                 -O "app_display_name=${APP_DISPLAY_NAME}" \

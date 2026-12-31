@@ -321,6 +321,7 @@ private data class RamblerDispatchTypes(
     val sentinelFieldRef: String,
     val dispatcherType: String,
     val dispatcherSendRef: String,
+    val dispatcherSendIsInterface: Boolean,
 )
 
 private fun installDirectRamblerBridge() {
@@ -344,6 +345,8 @@ private fun installDirectRamblerBridge() {
         it.name == "dispatchLaunchJetsonHost" && it.parameterTypes.size == 1
     } ?: error("dispatchLaunchJetsonHost stub not found on $KEYBOARD_RUNTIME")
 
+    val sendOpcode = if (types.dispatcherSendIsInterface) "invoke-interface" else "invoke-virtual"
+
     // Only mutate bytecode after all discovery and stub checks succeed.
     replaceMethodBody(
         owner = runtimeClass,
@@ -365,14 +368,14 @@ private fun installDirectRamblerBridge() {
             new-instance v0, ${types.keyDataType}
             const/16 v1, $LAUNCH_JETSON_IME_KEYCODE
             const/4 v2, 0x0
-            const/4 v3, 0x0
+            const-string v3, ""
             const v4, 0x7fffffff
             invoke-direct {v0, v1, v2, v3, v4}, ${types.keyDataCtorRef}
             invoke-static {v0}, ${types.eventFactoryRef}
             move-result-object v0
             sget-object v1, ${types.sentinelFieldRef}
             iput-object v1, v0, ${types.eventSourceFieldRef}
-            invoke-interface {p0, v0}, ${types.dispatcherSendRef}
+            $sendOpcode {p0, v0}, ${types.dispatcherSendRef}
             const/4 v0, 0x1
             return v0
         """.trimIndent(),
@@ -458,14 +461,16 @@ private fun discoverRamblerDispatchTypes(): RamblerDispatchTypes {
     } ?: error("Event factory (KeyData)->Event not found")
     val eventType = eventFactoryRef.returnType
 
-    val dispatcherSendRef = acceptInsns.firstNotNullOfOrNull { insn ->
+    val (dispatcherSendRef, dispatcherSendIsInterface) = acceptInsns.firstNotNullOfOrNull { insn ->
         val ref = insn.methodRefOrNull()
-        if (insn.opcode == Opcode.INVOKE_INTERFACE &&
+        val isIface = insn.opcode == Opcode.INVOKE_INTERFACE
+        val isVirt = insn.opcode == Opcode.INVOKE_VIRTUAL
+        if ((isIface || isVirt) &&
             ref != null &&
             ref.parameterTypes.map { p -> p.toString() } == listOf(eventType) &&
             ref.returnType == "V"
         ) {
-            ref
+            ref to isIface
         } else {
             null
         }
@@ -487,6 +492,7 @@ private fun discoverRamblerDispatchTypes(): RamblerDispatchTypes {
         sentinelFieldRef = sentinelFieldRef,
         dispatcherType = dispatcherType,
         dispatcherSendRef = dispatcherSendRef.toString(),
+        dispatcherSendIsInterface = dispatcherSendIsInterface,
     )
 }
 
