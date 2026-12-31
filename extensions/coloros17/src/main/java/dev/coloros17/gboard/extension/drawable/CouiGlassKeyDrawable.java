@@ -416,34 +416,42 @@ public final class CouiGlassKeyDrawable extends Drawable {
     private void drawSpacebarWaveform(Canvas canvas, int w, int h, float effRadius) {
         float active = waveformActiveProgress;
 
-        // 1. Full-width flowing cyan -> violet -> gold Breeno wave & glowing border rim inside spacebar.
+        // 1. Borderless blurred aurora morph (7 glowing nodes melting into drifting color clouds).
         if (active > 0.004f) {
             ensureClipPath(w, h, effRadius);
             CouiBreenoWaveShader.drawBreenoWave(
-                    canvas, clipPath, w, h, effRadius, density, active, waveformPhase);
+                    canvas, clipPath, w, h, effRadius, density, active, waveformPhase, dark);
         }
 
-        // 2. Resting 7-bar ColorOS waveform icon smoothly flattens toward centerline & fades out as Breeno blooms in.
-        float fadeOut = 1f - smoothStep(0f, 0.45f, active);
+        // 2. Resting 7-bar ColorOS icon begins animating, widens & spreads in lockstep with the shader nodes.
+        float fadeOut = 1f - smoothStep(0f, 0.52f, active);
         if (fadeOut <= 0.005f) {
             return;
         }
+        float inv = 1f - Math.max(0f, Math.min(1f, active));
+        float ease = 1f - inv * inv * inv;
         int idleColor = dark ? 0xDEFFFFFF : 0xB8000000;
         int idleAlpha = Math.round(Color.alpha(idleColor) * fadeOut);
         waveformPaint.setColor((idleAlpha << 24) | (idleColor & 0x00FFFFFF));
 
-        float barW = Math.max(2f, 2.15f * density);
-        float stretch = 1f + 0.55f * (1f - fadeOut);
-        float step = 4.05f * density * stretch;
+        float baseBarW = Math.max(2f, 2.15f * density);
+        float barW = baseBarW * (1f + 1.15f * ease);
+        float spread = 1f + 2.1f * ease * ease;
+        float step = 4.05f * density * spread;
         float maxStaticH = Math.min(h * 0.52f, 17.5f * density);
-        float hScale = 0.25f + 0.75f * fadeOut;
         float totalW = step * (WAVEFORM_RATIOS.length - 1);
         float startX = (w - totalW) * 0.5f;
         float cy = h * 0.5f;
         float capR = barW * 0.5f;
 
         for (int i = 0; i < WAVEFORM_RATIOS.length; i++) {
-            float bh = Math.max(barW * 0.85f, maxStaticH * WAVEFORM_RATIOS[i] * hScale);
+            float idleH = Math.max(baseBarW, maxStaticH * WAVEFORM_RATIOS[i]);
+            float animBoost = 1f;
+            if (active > 0.004f) {
+                float wave = 0.72f + 0.55f * (0.5f + 0.5f * (float) Math.sin(waveformPhase * 2.0f + i * 0.9f));
+                animBoost = 1f + (wave - 1f) * Math.min(1f, active * 2.2f);
+            }
+            float bh = Math.max(barW, idleH * animBoost);
             float cx = startX + i * step;
             waveBarRect.set(cx - capR, cy - bh * 0.5f, cx + capR, cy + bh * 0.5f);
             canvas.drawRoundRect(waveBarRect, capR, capR, waveformPaint);

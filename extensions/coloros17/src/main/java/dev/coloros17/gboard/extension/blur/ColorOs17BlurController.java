@@ -24,6 +24,7 @@ import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import dev.coloros17.gboard.extension.drawable.BottomStripBlurDrawable;
 import dev.coloros17.gboard.extension.drawable.CouiPanelContourDrawable;
 import dev.coloros17.gboard.extension.drawable.SafeBlurLayerDrawable;
 import dev.coloros17.gboard.extension.theme.ColorOs17Palette;
@@ -34,8 +35,8 @@ import dev.coloros17.gboard.extension.theme.ColorOs17Prefs;
  *
  * - Standalone mode: installs software-safe BackgroundBlurDrawable via ViewRootImpl onto
  *   .keyboard-base-area, clips top corners to ColorOS 17 squircle/rounded radius, paints
- *   seamless blurred nav strip on InputView's bottom padding, and attaches the top luminous
- *   contour rim overlay.
+ *   seamless blurred nav strip via BottomStripBlurDrawable on InputView (or DecorView fallback)
+ *   covering any gap below keyboardRoot, and attaches the top luminous contour rim overlay.
  * - Coexistence mode: if jasonwu1994's GboardFrostedGlassRuntime is already active on
  *   .keyboard-base-area, preserves its blur layer (preventing double-blur) and layers our
  *   ColorOS 17 top contour rim overlay cleanly on top.
@@ -65,15 +66,17 @@ public final class ColorOs17BlurController {
     private CouiPanelContourDrawable panelContourOverlay;
     private final Rect contourBounds = new Rect();
 
-    // Seamless blurred navigation bar strip in InputView's bottom padding
-    private View navInputView;
+    // Seamless blurred navigation bar strip mounted via View.setBackground on InputView (or DecorView fallback)
+    private View navHostView;
     private Object navWindowToken;
-    private boolean navOriginalWillNotDraw;
-    private SafeBlurLayerDrawable navOverlayDrawable;
+    private Drawable navOriginalBackground;
+    private BottomStripBlurDrawable navStripDrawable;
     private Drawable navRawBlurDrawable;
-    private ColorDrawable navTintDrawable;
-    private final Rect navBounds = new Rect();
     private int navBlurRadius = -1;
+    private int navAppliedStripTop = -1;
+    private int navAppliedHostW = -1;
+    private int navAppliedHostH = -1;
+    private int navAppliedPanelFill = 0;
     private boolean navStripJoined;
 
     private boolean coexistingWithExternalBlur;
@@ -82,11 +85,17 @@ public final class ColorOs17BlurController {
     // Saved IME window navigation bar state for clean restore when disabled
     private Window styledWindow;
     private int originalNavBarColor;
+    private int originalNavBarDividerColor;
+    private boolean hasOriginalNavBarDivider;
+    private boolean originalDrawsSystemBarBgs;
+    private boolean hasOriginalDrawsSystemBarBgs;
     private boolean originalNavBarContrastEnforced;
     private boolean hasOriginalNavBarContrast;
     private int originalSystemBarsAppearance;
     private boolean hasOriginalAppearance;
     private int originalSystemUiVisibility;
+    private int appliedNavBarColor;
+    private boolean appliedLightNavIcons;
 
     public boolean isCoexistingWithExternalBlur() {
         return coexistingWithExternalBlur;
@@ -159,15 +168,28 @@ public final class ColorOs17BlurController {
                 && BLUR_FAILURES.get() < MAX_BLUR_FAILURES;
 
         if (!externalBlur) {
-            int navHeight = isDocked ? resolveDockedNavHeight(inputView, keyboardRoot, density) : 0;
             boolean wantNav = isDocked && cfg.seamlessNavBar;
             float bottomRadius = isDocked ? 0f : topRadius;
 
-            if (wantNav && navHeight > 0) {
-                if (wantBlur) {
-                    navStripJoined = updateNavigationStrip(inputView, navHeight, cfg.blurRadiusPx, palette.panelFill);
+            if (wantNav) {
+                View targetHost = inputView;
+                int stripTop = resolveDockedNavStripTop(inputView, keyboardRoot, density);
+                if (stripTop < 0 && window != null) {
+                    View decor = window.peekDecorView();
+                    if (decor != null && decor.isAttachedToWindow() && isTransparentOrNull(decor.getBackground())) {
+                        int decorStripTop = resolveDockedNavStripTop(decor, keyboardRoot, density);
+                        if (decorStripTop >= 0) {
+                            targetHost = decor;
+                            stripTop = decorStripTop;
+                        }
+                    }
+                }
+                if (stripTop >= 0 && targetHost != null) {
+                    navStripJoined = updateNavigationStrip(
+                            targetHost, stripTop, wantBlur ? cfg.blurRadiusPx : 0, palette.panelFill);
                 } else {
-                    navStripJoined = updateSolidNavigationStrip(inputView, navHeight, palette.panelFill);
+                    clearNavigationStrip();
+                    navStripJoined = false;
                 }
                 if (window != null) {
                     applyWindowNavBarStyle(
@@ -178,12 +200,7 @@ public final class ColorOs17BlurController {
             } else {
                 clearNavigationStrip();
                 navStripJoined = false;
-                if (wantNav && window != null) {
-                    // Navigation bar sits outside InputView: match its background & icon contrast directly.
-                    applyWindowNavBarStyle(window, palette.panelFill, !palette.dark);
-                } else {
-                    restoreWindowNavBarState();
-                }
+                restoreWindowNavBarState();
             }
 
             applyRootGlassBackground(keyboardRoot, wantBlur ? cfg.blurRadiusPx : 0,
@@ -197,6 +214,80 @@ public final class ColorOs17BlurController {
 
         // Apply the top panel contour rim overlay in both standalone and coexisting modes.
         updatePanelContourOverlay(keyboardRoot, w, h, topRadius, cfg, palette, density);
+    }
+
+    /**
+     * Returns {@code false} if the bottom navigation strip geometry, host background, or IME window
+     * navigation bar styling has drifted since the last {@link #apply} call.
+     */
+    public boolean isNavStateCurrent(
+            View inputView,
+            View keyboardRoot,
+            ColorOs17Prefs.Config cfg,
+            ColorOs17Palette palette,
+            float density) {
+        if (coexistingWithExternalBlur) return true;
+        if (keyboardRoot == null || inputView == null) return false;
+        boolean isDocked = ".keyboard-base-area.keyboard-outline".equals(keyboardRoot.getTag());
+        boolean wantNav = isDocked && cfg.seamlessNavBar;
+        if (!wantNav) {
+            return navHostView == null && styledWindow == null;
+        }
+
+        Window window = resolveWindow(inputView);
+        if (window != null) {
+            if (styledWindow != window) return false;
+            try {
+                if (window.getNavigationBarColor() != appliedNavBarColor) return false;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                        && window.isNavigationBarContrastEnforced()) {
+                    return false;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        View expectedHost = inputView;
+        int expectedTop = resolveDockedNavStripTop(inputView, keyboardRoot, density);
+        if (expectedTop < 0 && window != null) {
+            View decor = window.peekDecorView();
+            if (decor != null && decor.isAttachedToWindow()) {
+                int decorTop = resolveDockedNavStripTop(decor, keyboardRoot, density);
+                if (decorTop >= 0 && (decor == navHostView || isTransparentOrNull(decor.getBackground()))) {
+                    expectedHost = decor;
+                    expectedTop = decorTop;
+                }
+            }
+        }
+
+        if (expectedTop >= 0) {
+            if (!navStripJoined || navHostView != expectedHost || navStripDrawable == null) {
+                return false;
+            }
+            if (expectedHost.getBackground() != navStripDrawable) {
+                return false;
+            }
+            if (navAppliedStripTop != expectedTop
+                    || navAppliedHostW != expectedHost.getWidth()
+                    || navAppliedHostH != expectedHost.getHeight()
+                    || navAppliedPanelFill != palette.panelFill) {
+                return false;
+            }
+            boolean wantBlur = cfg.effectiveBlur(keyboardRoot.getContext())
+                    && isCrossWindowBlurSupported(keyboardRoot.getContext())
+                    && BLUR_FAILURES.get() < MAX_BLUR_FAILURES;
+            if (wantBlur && !navStripDrawable.hasBlur()) {
+                return false;
+            }
+            if (wantBlur && navBlurRadius != cfg.blurRadiusPx) {
+                return false;
+            }
+            if (!wantBlur && navStripDrawable.hasBlur()) {
+                return false;
+            }
+            return true;
+        }
+        return !navStripJoined && navHostView == null;
     }
 
     private void applyRootGlassBackground(
@@ -344,106 +435,109 @@ public final class ColorOs17BlurController {
                 true);
     }
 
-    private static int resolveDockedNavHeight(View inputView, View keyboardRoot, float density) {
-        if (inputView == null) return 0;
-        int padBottom = inputView.getPaddingBottom();
-        if (padBottom > 0) return padBottom;
-        int inputH = inputView.getHeight();
-        if (keyboardRoot == null || inputH <= 0) return 0;
-        int[] inLoc = new int[2];
-        int[] rootLoc = new int[2];
-        inputView.getLocationInWindow(inLoc);
-        keyboardRoot.getLocationInWindow(rootLoc);
-        int rootBottomInInput = (rootLoc[1] - inLoc[1]) + keyboardRoot.getHeight();
-        int below = inputH - rootBottomInInput;
-        int maxNav = Math.round(96f * density);
-        return (below > 0 && below <= maxNav) ? below : 0;
+    private static boolean isTransparentOrNull(Drawable bg) {
+        if (bg == null) return true;
+        return bg instanceof ColorDrawable cd && Color.alpha(cd.getColor()) == 0;
     }
 
-    private boolean updateNavigationStrip(View inputView, int navHeight, int blurRadiusPx, int panelFill) {
+    /**
+     * Resolves the top Y coordinate (in {@code host}'s local coordinates) of the bottom docked
+     * navigation/dismiss strip that sits below {@code keyboardRoot}, or {@code -1} if none exists.
+     */
+    private static int resolveDockedNavStripTop(View host, View keyboardRoot, float density) {
+        if (host == null || keyboardRoot == null) return -1;
+        int hostH = host.getHeight();
+        int hostW = host.getWidth();
+        if (hostH <= 0 || hostW <= 0) return -1;
+
+        int maxNav = Math.round(120f * density);
+        int stripTop = hostH;
+
+        int padBottom = host.getPaddingBottom();
+        if (padBottom > 0 && padBottom <= maxNav) {
+            stripTop = Math.min(stripTop, hostH - padBottom);
+        }
+
+        int[] hostLoc = new int[2];
+        int[] rootLoc = new int[2];
+        host.getLocationInWindow(hostLoc);
+        keyboardRoot.getLocationInWindow(rootLoc);
+        int rootBottomInHost = (rootLoc[1] - hostLoc[1]) + keyboardRoot.getHeight();
+        int belowRoot = hostH - rootBottomInHost;
+        if (belowRoot > 0 && belowRoot <= maxNav) {
+            stripTop = Math.min(stripTop, rootBottomInHost);
+        }
+
+        return (stripTop >= 0 && stripTop < hostH) ? stripTop : -1;
+    }
+
+    private boolean updateNavigationStrip(View host, int stripTop, int blurRadiusPx, int panelFill) {
         try {
-            int w = inputView.getWidth();
-            int h = inputView.getHeight();
-            if (navHeight <= 0 || w <= 0 || h <= navHeight) {
+            int w = host.getWidth();
+            int h = host.getHeight();
+            if (stripTop < 0 || stripTop >= h || w <= 0 || h <= 0) {
                 clearNavigationStrip();
                 return false;
             }
-            Object token = inputView.getWindowToken();
-            boolean recreate = (navInputView != inputView)
+            Object token = host.getWindowToken();
+            boolean wantBlur = blurRadiusPx > 0;
+            boolean needRecreate = (navHostView != host)
                     || (token != null && navWindowToken != null && token != navWindowToken)
-                    || navOverlayDrawable == null
-                    || navRawBlurDrawable == null;
+                    || navStripDrawable == null
+                    || host.getBackground() != navStripDrawable
+                    || (wantBlur && !navStripDrawable.hasBlur())
+                    || (!wantBlur && navStripDrawable.hasBlur());
 
-            Rect next = new Rect(0, h - navHeight, w, h);
-            if (recreate) {
-                clearNavigationStrip();
-                Drawable blur = createBackgroundBlurDrawable(inputView, blurRadiusPx, 0f, 0f, 0f, 0f);
-                if (blur == null) return false;
-                navInputView = inputView;
+            if (needRecreate) {
+                Drawable preservedOrig = (navHostView == host && host.getBackground() == navStripDrawable)
+                        ? navOriginalBackground
+                        : host.getBackground();
+                if (navHostView != null && navHostView != host) {
+                    clearNavigationStrip();
+                } else if (navRawBlurDrawable != null) {
+                    try {
+                        navRawBlurDrawable.setVisible(false, false);
+                    } catch (Throwable ignored) {
+                    }
+                    navRawBlurDrawable = null;
+                }
+
+                Drawable blur = wantBlur
+                        ? createBackgroundBlurDrawable(host, blurRadiusPx, 0f, 0f, 0f, 0f)
+                        : null;
+                ColorDrawable tint = new ColorDrawable(panelFill);
+                BottomStripBlurDrawable strip = new BottomStripBlurDrawable(preservedOrig, blur, tint);
+                strip.updateStrip(stripTop, w, h, panelFill);
+
+                navHostView = host;
                 navWindowToken = token;
-                navOriginalWillNotDraw = inputView.willNotDraw();
+                navOriginalBackground = preservedOrig;
                 navRawBlurDrawable = blur;
-                navTintDrawable = new ColorDrawable(panelFill);
-                navOverlayDrawable = new SafeBlurLayerDrawable(blur, navTintDrawable);
-                navOverlayDrawable.setBlurFailureListener(err -> {
-                    BLUR_FAILURES.incrementAndGet();
-                    inputView.post(this::clearNavigationStrip);
-                });
-                navBounds.set(next);
-                navOverlayDrawable.setBounds(navBounds);
-                navBlurRadius = blurRadiusPx;
-                inputView.getOverlay().add(navOverlayDrawable);
-                scheduleFirstBlurCommit(inputView);
-            }
-            if (!inputView.willNotDraw()) {
-                inputView.setWillNotDraw(true);
-            }
-            if (navTintDrawable != null && navTintDrawable.getColor() != panelFill) {
-                navTintDrawable.setColor(panelFill);
-                navOverlayDrawable.invalidateSelf();
-            }
-            if (!navBounds.equals(next)) {
-                navBounds.set(next);
-                navOverlayDrawable.setBounds(navBounds);
-            }
-            if (navBlurRadius != blurRadiusPx) {
-                configureBlurDrawable(navRawBlurDrawable, blurRadiusPx, 0f, 0f, 0f, 0f);
-                navBlurRadius = blurRadiusPx;
+                navStripDrawable = strip;
+                navBlurRadius = blur != null ? blurRadiusPx : 0;
+                navAppliedStripTop = stripTop;
+                navAppliedHostW = w;
+                navAppliedHostH = h;
+                navAppliedPanelFill = panelFill;
+
+                host.setBackground(strip);
+                if (blur != null) {
+                    scheduleFirstBlurCommit(host);
+                }
+            } else {
+                if (navRawBlurDrawable != null && navBlurRadius != blurRadiusPx) {
+                    configureBlurDrawable(navRawBlurDrawable, blurRadiusPx, 0f, 0f, 0f, 0f);
+                    navBlurRadius = blurRadiusPx;
+                }
+                navStripDrawable.updateStrip(stripTop, w, h, panelFill);
+                navAppliedStripTop = stripTop;
+                navAppliedHostW = w;
+                navAppliedHostH = h;
+                navAppliedPanelFill = panelFill;
             }
             return true;
         } catch (Throwable ignored) {
             clearNavigationStrip();
-            return false;
-        }
-    }
-
-    private boolean updateSolidNavigationStrip(View inputView, int navHeight, int panelFill) {
-        try {
-            int w = inputView.getWidth();
-            int h = inputView.getHeight();
-            if (navHeight <= 0 || w <= 0 || h <= navHeight) return false;
-            Rect next = new Rect(0, h - navHeight, w, h);
-            if (navInputView != inputView || navTintDrawable == null || navOverlayDrawable != null) {
-                clearNavigationStrip();
-                navInputView = inputView;
-                navOriginalWillNotDraw = inputView.willNotDraw();
-                navTintDrawable = new ColorDrawable(panelFill);
-                navBounds.set(next);
-                navTintDrawable.setBounds(navBounds);
-                inputView.getOverlay().add(navTintDrawable);
-            }
-            if (!inputView.willNotDraw()) {
-                inputView.setWillNotDraw(true);
-            }
-            if (navTintDrawable.getColor() != panelFill) {
-                navTintDrawable.setColor(panelFill);
-            }
-            if (!navBounds.equals(next)) {
-                navBounds.set(next);
-                navTintDrawable.setBounds(navBounds);
-            }
-            return true;
-        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -455,6 +549,16 @@ public final class ColorOs17BlurController {
                 restoreWindowNavBarState();
                 styledWindow = window;
                 originalNavBarColor = window.getNavigationBarColor();
+                WindowManager.LayoutParams attrs = window.getAttributes();
+                if (attrs != null) {
+                    originalDrawsSystemBarBgs =
+                            (attrs.flags & WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS) != 0;
+                    hasOriginalDrawsSystemBarBgs = true;
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    originalNavBarDividerColor = window.getNavigationBarDividerColor();
+                    hasOriginalNavBarDivider = true;
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     originalNavBarContrastEnforced = window.isNavigationBarContrastEnforced();
                     hasOriginalNavBarContrast = true;
@@ -472,12 +576,20 @@ public final class ColorOs17BlurController {
                     }
                 }
             }
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             if (window.getNavigationBarColor() != navBarColor) {
                 window.setNavigationBarColor(navBarColor);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                if (window.getNavigationBarDividerColor() != Color.TRANSPARENT) {
+                    window.setNavigationBarDividerColor(Color.TRANSPARENT);
+                }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 window.setNavigationBarContrastEnforced(false);
             }
+            appliedNavBarColor = navBarColor;
+            appliedLightNavIcons = lightNavIcons;
             View decor = window.peekDecorView();
             if (decor != null) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -505,6 +617,12 @@ public final class ColorOs17BlurController {
         if (window == null) return;
         try {
             window.setNavigationBarColor(originalNavBarColor);
+            if (hasOriginalDrawsSystemBarBgs && !originalDrawsSystemBarBgs) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && hasOriginalNavBarDivider) {
+                window.setNavigationBarDividerColor(originalNavBarDividerColor);
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasOriginalNavBarContrast) {
                 window.setNavigationBarContrastEnforced(originalNavBarContrastEnforced);
             }
@@ -523,8 +641,12 @@ public final class ColorOs17BlurController {
         } catch (Throwable ignored) {
         }
         styledWindow = null;
+        hasOriginalDrawsSystemBarBgs = false;
+        hasOriginalNavBarDivider = false;
         hasOriginalNavBarContrast = false;
         hasOriginalAppearance = false;
+        appliedNavBarColor = 0;
+        appliedLightNavIcons = false;
     }
 
     private void scheduleFirstBlurCommit(View view) {
@@ -564,15 +686,12 @@ public final class ColorOs17BlurController {
     }
 
     private void clearNavigationStrip() {
-        if (navInputView != null) {
+        if (navHostView != null) {
             try {
-                if (navOverlayDrawable != null) {
-                    navInputView.getOverlay().remove(navOverlayDrawable);
-                } else if (navTintDrawable != null) {
-                    navInputView.getOverlay().remove(navTintDrawable);
+                if (navHostView.getBackground() == navStripDrawable) {
+                    navHostView.setBackground(navOriginalBackground);
                 }
-                navInputView.setWillNotDraw(navOriginalWillNotDraw);
-                navInputView.invalidate();
+                navHostView.invalidate();
             } catch (Throwable ignored) {
             }
         }
@@ -582,13 +701,16 @@ public final class ColorOs17BlurController {
             } catch (Throwable ignored) {
             }
         }
-        navInputView = null;
+        navHostView = null;
         navWindowToken = null;
-        navOverlayDrawable = null;
+        navOriginalBackground = null;
+        navStripDrawable = null;
         navRawBlurDrawable = null;
-        navTintDrawable = null;
         navBlurRadius = -1;
-        navBounds.setEmpty();
+        navAppliedStripTop = -1;
+        navAppliedHostW = -1;
+        navAppliedHostH = -1;
+        navAppliedPanelFill = 0;
         navStripJoined = false;
     }
 

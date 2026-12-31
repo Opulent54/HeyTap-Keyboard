@@ -647,6 +647,13 @@ public final class ColorOs17KeyboardRuntime {
                 canaryStale = true;
             }
         }
+        if (!canaryStale) {
+            View headerPill = state.headerPillCanary != null ? state.headerPillCanary.get() : null;
+            if (headerPill != null && headerPill.isAttachedToWindow()
+                    && !(headerPill.getBackground() instanceof CouiGlassKeyDrawable)) {
+                canaryStale = true;
+            }
+        }
         if (!canaryStale && cfg.oppoIconsEnabled) {
             ImageView micCanary = state.micIconCanary != null ? state.micIconCanary.get() : null;
             if (micCanary != null && micCanary.isAttachedToWindow()
@@ -683,10 +690,35 @@ public final class ColorOs17KeyboardRuntime {
                     }
                 }
             }
+            // If Gboard swapped out the toolbar entry/mic icon (leaving canary null or detached)
+            // while the header area is visible, periodically rescan so default 4-dots/mic never stick.
+            if (!canaryStale) {
+                View header = state.mainHeaderArea != null ? state.mainHeaderArea.get() : null;
+                boolean headerVisible = header != null && header.isAttachedToWindow()
+                        && header.getVisibility() == View.VISIBLE && header.getWidth() > 0;
+                boolean entryMissing = (state.entryIconCanary == null
+                        || state.entryIconCanary.get() == null
+                        || !state.entryIconCanary.get().isAttachedToWindow());
+                boolean micMissing = (state.micIconCanary == null
+                        || state.micIconCanary.get() == null
+                        || !state.micIconCanary.get().isAttachedToWindow());
+                if (headerVisible && (entryMissing || micMissing)) {
+                    long nowMs = SystemClock.uptimeMillis();
+                    if (nowMs - state.lastMissingCanaryScanMs >= 250L) {
+                        state.lastMissingCanaryScanMs = nowMs;
+                        canaryStale = true;
+                    }
+                }
+            }
         }
+
+        float fastDensity = context.getResources().getDisplayMetrics().density;
+        boolean navCurrent = cachedRoot != null
+                && state.blurController.isNavStateCurrent(inputView, cachedRoot, cfg, palette, fastDensity);
 
         if (!state.structureDirty
                 && !canaryStale
+                && navCurrent
                 && cachedRoot != null
                 && cachedRoot.isAttachedToWindow()
                 && cachedRoot.getVisibility() == View.VISIBLE
@@ -698,7 +730,10 @@ public final class ColorOs17KeyboardRuntime {
                 && state.appliedKeyGapDp == cfg.keyGapDp
                 && state.appliedFontScalePct == cfg.keyFontScalePct
                 && state.appliedRootW == cachedRoot.getWidth()
-                && state.appliedRootH == cachedRoot.getHeight()) {
+                && state.appliedRootH == cachedRoot.getHeight()
+                && state.appliedInputW == inputView.getWidth()
+                && state.appliedInputH == inputView.getHeight()
+                && state.appliedInputPadBottom == inputView.getPaddingBottom()) {
             return false;
         }
 
@@ -707,7 +742,7 @@ public final class ColorOs17KeyboardRuntime {
             return false;
         }
         boolean isDocked = DOCKED_ROOT_TAG.equals(root.getTag());
-        float density = context.getResources().getDisplayMetrics().density;
+        float density = fastDensity;
 
         if (state.appliedDark != palette.dark || state.appliedConfigVersion != cfg.version) {
             CouiContourShaderEngine.clearCache();
@@ -733,6 +768,9 @@ public final class ColorOs17KeyboardRuntime {
         state.appliedFontScalePct = cfg.keyFontScalePct;
         state.appliedRootW = root.getWidth();
         state.appliedRootH = root.getHeight();
+        state.appliedInputW = inputView.getWidth();
+        state.appliedInputH = inputView.getHeight();
+        state.appliedInputPadBottom = inputView.getPaddingBottom();
         state.wasApplied = true;
         return layoutChanged;
     }
@@ -1052,6 +1090,7 @@ public final class ColorOs17KeyboardRuntime {
         state.switchKeyCanary = null;
         state.candidateCanary = null;
         state.iconTintCanary = null;
+        state.headerPillCanary = null;
         state.micIconCanary = null;
         state.entryIconCanary = null;
         state.shiftIconCanary = null;
@@ -1183,6 +1222,12 @@ public final class ColorOs17KeyboardRuntime {
                     applyGlassKey(pillTarget, CouiGlassKeyDrawable.ROLE_CIRCLE_PILL,
                             palette.circlePillFill, palette.modifierActivatedFill,
                             999f, circleLine, circleGlow, false, palette, cfg.keyGapDp, density, state);
+                    if (state.headerPillCanary == null
+                            && (t.tag.contains(".access-point-menu-icon")
+                            || t.tag.contains(".access-point-entry-menu-icon")
+                            || t.tag.contains(".background-icon.for-mic"))) {
+                        state.headerPillCanary = new WeakReference<>(pillTarget);
+                    }
                     styleKeyContent(pillTarget, false, lettersUppercase, cfg, keyTypeface,
                             palette.primaryText, palette.secondaryText, density, state);
                     break;
@@ -2900,6 +2945,7 @@ public final class ColorOs17KeyboardRuntime {
         state.switchKeyCanary = null;
         state.candidateCanary = null;
         state.iconTintCanary = null;
+        state.headerPillCanary = null;
         state.micIconCanary = null;
         state.entryIconCanary = null;
         state.shiftIconCanary = null;
@@ -2908,6 +2954,10 @@ public final class ColorOs17KeyboardRuntime {
         state.appliedLettersUppercase = false;
         state.preDrawSkipCount = 0;
         state.appliedKeyGapDp = -1;
+        state.appliedInputW = -1;
+        state.appliedInputH = -1;
+        state.appliedInputPadBottom = -1;
+        state.lastMissingCanaryScanMs = 0L;
         state.targets.clear();
         state.wrapperClearTargets.clear();
         state.bodyAreas.clear();
@@ -2975,6 +3025,7 @@ public final class ColorOs17KeyboardRuntime {
         WeakReference<TextView> switchKeyCanary;
         WeakReference<TextView> candidateCanary;
         WeakReference<ImageView> iconTintCanary;
+        WeakReference<View> headerPillCanary;
         WeakReference<ImageView> micIconCanary;
         WeakReference<ImageView> entryIconCanary;
         WeakReference<ImageView> shiftIconCanary;
@@ -2986,6 +3037,7 @@ public final class ColorOs17KeyboardRuntime {
         boolean wasApplied;
         boolean appliedLettersUppercase;
         int preDrawSkipCount;
+        long lastMissingCanaryScanMs;
         Runnable hideCleanup;
 
         int appliedConfigVersion = -1;
@@ -2997,5 +3049,8 @@ public final class ColorOs17KeyboardRuntime {
         int appliedFontScalePct = -1;
         int appliedRootW = -1;
         int appliedRootH = -1;
+        int appliedInputW = -1;
+        int appliedInputH = -1;
+        int appliedInputPadBottom = -1;
     }
 }
