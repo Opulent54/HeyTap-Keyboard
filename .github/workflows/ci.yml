@@ -6,11 +6,38 @@ on:
       - main
       - master
   pull_request:
+  workflow_dispatch:
+    inputs:
+      gboard_xapk_url:
+        description: 'Direct download URL for base Gboard XAPK/APK to patch'
+        required: false
+        type: string
+      package_name:
+        description: 'Patched APK package name'
+        required: false
+        default: 'dev.coloros17.gboard'
+        type: string
+      app_display_name:
+        description: 'Patched APK display name'
+        required: false
+        default: 'Gboard ColorOS 17'
+        type: string
+      gboard_patches_version:
+        description: 'jasonwu1994/Gboard-patches release version (without v prefix)'
+        required: false
+        default: '5.1.0'
+        type: string
 
 jobs:
   build:
-    name: Build & Verify Patches
+    name: Build & Verify APK
     runs-on: ubuntu-latest
+    env:
+      MORPHE_VERSION: '2.7.0'
+      GBOARD_PATCHES_VERSION: ${{ inputs.gboard_patches_version || '5.1.0' }}
+      GBOARD_XAPK_URL: ${{ inputs.gboard_xapk_url || vars.GBOARD_XAPK_URL }}
+      PACKAGE_NAME: ${{ inputs.package_name || 'dev.coloros17.gboard' }}
+      APP_DISPLAY_NAME: ${{ inputs.app_display_name || 'Gboard ColorOS 17' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,11 +51,111 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Android patch bundle and verify APIs
+      - name: Build patches and verify Android APIs
         run: ./gradlew :patches:buildAndroid :patches:generatePatchesList
 
-      - name: Upload patch bundle artifact
+      - name: Check base Gboard URL
+        id: check_url
+        run: |
+          if [ -n "${GBOARD_XAPK_URL}" ]; then
+            echo "has_url=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_url=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::Skipping APK patching because no base Gboard URL was provided. Run this workflow manually with gboard_xapk_url or set the GBOARD_XAPK_URL repository variable."
+          fi
+
+      - name: Download patching tools and base Gboard
+        if: steps.check_url.outputs.has_url == 'true'
+        id: download
+        run: |
+          set -euo pipefail
+          mkdir -p tools/base build
+
+          curl -fL "https://github.com/MorpheApp/morphe-desktop/releases/download/v${MORPHE_VERSION}/morphe-desktop-${MORPHE_VERSION}-all.jar" \
+            -o tools/morphe-desktop.jar
+
+          curl -fL "https://github.com/jasonwu1994/Gboard-patches/releases/download/v${GBOARD_PATCHES_VERSION}/patches-${GBOARD_PATCHES_VERSION}.mpp" \
+            -o tools/gboard-patches.mpp
+
+          url_path="${GBOARD_XAPK_URL%%\?*}"
+          case "${url_path}" in
+            *.apk) ext="apk" ;;
+            *.apkm) ext="apkm" ;;
+            *.apks) ext="apks" ;;
+            *) ext="xapk" ;;
+          esac
+          base_file="tools/base/gboard.${ext}"
+          curl -fL "${GBOARD_XAPK_URL}" -o "${base_file}"
+          echo "base_file=${base_file}" >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare signing keystore
+        if: steps.check_url.outputs.has_url == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keystore_path="tools/release.keystore"
+          if [ -n "${KEYSTORE_BASE64}" ]; then
+            if [ -z "${KEYSTORE_PASSWORD}" ] || [ -z "${KEY_ALIAS}" ] || [ -z "${KEY_PASSWORD}" ]; then
+              echo "::error::KEYSTORE_BASE64 is set, so KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD secrets must also be set."
+              exit 1
+            fi
+            printf '%s' "${KEYSTORE_BASE64}" | base64 -d > "${keystore_path}"
+            echo "KS_PATH=${keystore_path}" >> "${GITHUB_ENV}"
+            echo "KS_PASS=${KEYSTORE_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "KS_ALIAS=${KEY_ALIAS}" >> "${GITHUB_ENV}"
+            echo "KS_KEY_PASS=${KEY_PASSWORD}" >> "${GITHUB_ENV}"
+          else
+            echo "::warning::KEYSTORE_BASE64 secret is not configured; generating a temporary keystore. APKs signed with different temporary keys cannot update in place."
+            ephemeral_pass="coloros17ci"
+            ephemeral_alias="coloros17"
+            keytool -genkeypair -v \
+              -keystore "${keystore_path}" \
+              -storetype PKCS12 \
+              -storepass "${ephemeral_pass}" \
+              -keypass "${ephemeral_pass}" \
+              -alias "${ephemeral_alias}" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=ColorOS17 Gboard CI, O=CI, C=US" >/dev/null 2>&1
+            echo "KS_PATH=${keystore_path}" >> "${GITHUB_ENV}"
+            echo "KS_PASS=${ephemeral_pass}" >> "${GITHUB_ENV}"
+            echo "KS_ALIAS=${ephemeral_alias}" >> "${GITHUB_ENV}"
+            echo "KS_KEY_PASS=${ephemeral_pass}" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Patch Gboard APK (stacked)
+        if: steps.check_url.outputs.has_url == 'true'
+        env:
+          BASE_FILE: ${{ steps.download.outputs.base_file }}
+        run: |
+          set -euo pipefail
+          our_mpp="$(ls -t patches/build/libs/*.mpp | head -n 1)"
+          out_apk="build/gboard-coloros17-stacked.apk"
+
+          java -jar tools/morphe-desktop.jar patch \
+            -p tools/gboard-patches.mpp \
+              -d "Frosted Glass" \
+              -d "Rounded Keyboard Panel" \
+              -e "Package Rename" \
+                -O "package_name=${PACKAGE_NAME}" \
+                -O "app_display_name=${APP_DISPLAY_NAME}" \
+            -p "${our_mpp}" \
+              -d "Package Rename" \
+            --keystore "${KS_PATH}" \
+            --keystore-password "${KS_PASS}" \
+            --keystore-entry-alias "${KS_ALIAS}" \
+            --keystore-entry-password "${KS_KEY_PASS}" \
+            --out "${out_apk}" \
+            "${BASE_FILE}"
+
+          ls -lh "${out_apk}"
+
+      - name: Upload patched APK artifact
+        if: steps.check_url.outputs.has_url == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: coloros17-gboard-patches-mpp
-          path: patches/build/libs/*.mpp
+          name: gboard-coloros17-apk
+          path: build/*.apk
