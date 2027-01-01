@@ -1639,6 +1639,7 @@ public final class ColorOs17KeyboardRuntime {
             if (state.lastTrackedInputW != state.observedInputView.getWidth()) {
                 state.lastTrackedInputW = state.observedInputView.getWidth();
                 state.qwertyRootHeight = 0;
+                state.qwertySpanFromBottom = 0;
                 state.savedNavGapPx = 0;
             }
             if (hasVisibleSpacebar) {
@@ -1647,6 +1648,21 @@ public final class ColorOs17KeyboardRuntime {
                 }
                 if (root.getHeight() > Math.round(180f * density)) {
                     state.qwertyRootHeight = root.getHeight();
+                    android.view.Window qWin = ColorOs17BlurController.resolveWindow(state.observedInputView);
+                    View qDecor = qWin != null ? qWin.peekDecorView() : null;
+                    if (qDecor == null || !qDecor.isAttachedToWindow() || qDecor.getHeight() <= 0) {
+                        qDecor = state.observedInputView;
+                    }
+                    if (qDecor != null && qDecor.isAttachedToWindow() && qDecor.getHeight() > 0) {
+                        int[] qdLoc = new int[2];
+                        int[] qrLoc = new int[2];
+                        qDecor.getLocationInWindow(qdLoc);
+                        root.getLocationInWindow(qrLoc);
+                        int span = (qdLoc[1] + qDecor.getHeight()) - qrLoc[1];
+                        if (span > Math.round(180f * density) && span <= qDecor.getHeight()) {
+                            state.qwertySpanFromBottom = span;
+                        }
+                    }
                 }
             }
         }
@@ -1745,26 +1761,28 @@ public final class ColorOs17KeyboardRuntime {
             }
         }
 
-        // 1. Measure nav gap only while root is unextended to prevent doubling/oscillation.
+        // 1. Measure live gap between root and decor without blindly inflating root above QWERTY.
         int prevRootExtend = (state.sizedRootRef != null && state.sizedRootRef.get() == root)
                 ? state.extendedRootBottomPx : 0;
+        int liveGap = decorBot - currentRootBot;
         if (prevRootExtend == 0) {
-            int measuredGap = decorBot - currentRootBot;
-            state.savedNavGapPx = (measuredGap > 0 && measuredGap <= maxRootExtend) ? measuredGap : 0;
+            state.savedNavGapPx = (liveGap > 0 && liveGap <= maxRootExtend) ? liveGap : 0;
         }
-        int navGapPx = state.savedNavGapPx;
-        int baseHeight = state.qwertyRootHeight > Math.round(180f * density)
+        int navGapPx = (liveGap > 0 && liveGap <= maxRootExtend) ? liveGap : state.savedNavGapPx;
+        int minPanelH = Math.round(180f * density);
+        int baseHeight = state.qwertyRootHeight > minPanelH
                 ? state.qwertyRootHeight
                 : (state.origRootHeight > 0 ? state.origRootHeight : Math.max(0, rootH - prevRootExtend));
-        int desiredRootHeight = Math.min(decor.getHeight(), baseHeight + navGapPx);
+        int maxRootHeight = state.qwertySpanFromBottom > minPanelH
+                ? Math.min(decor.getHeight(), Math.max(minPanelH, state.qwertySpanFromBottom - Math.max(0, liveGap)))
+                : Math.min(decor.getHeight(), baseHeight);
+        int desiredRootHeight = Math.min(maxRootHeight, baseHeight);
 
         boolean changed = false;
         boolean rootJustChanged = false;
-        if (navGapPx > 0 || (state.qwertyRootHeight > 0 && Math.abs(rootH - desiredRootHeight) > 2)) {
-            rootJustChanged = applyRootBottomHeight(root, decor, state, navGapPx, desiredRootHeight);
-            changed |= rootJustChanged;
-        } else if (prevRootExtend > 0) {
-            rootJustChanged = restoreRootBottomHeight(state);
+        if (navGapPx > 0 || prevRootExtend > 0
+                || (state.qwertySpanFromBottom > minPanelH && Math.abs(rootH - desiredRootHeight) > 2)) {
+            rootJustChanged = applyRootBottomHeight(root, decor, state, navGapPx, liveGap, baseHeight, density);
             changed |= rootJustChanged;
         }
 
@@ -2086,10 +2104,12 @@ public final class ColorOs17KeyboardRuntime {
                 View mt = s.marginTarget != null ? s.marginTarget.get() : sv;
                 boolean restoreMargins = mt == null || !adjustedMargins.containsKey(mt);
                 restoreSingleScrollRow(sv, s, restoreMargins);
+                state.scrollEdgeBlur.setTopClip(sv, 0, false);
                 it.remove();
                 changed = true;
             }
         }
+        updateScrollClipBounds(state);
         return changed;
     }
 
@@ -2255,13 +2275,23 @@ public final class ColorOs17KeyboardRuntime {
         View kitchenSv = (kitchen != null && state.activeKitchenSvRef != null)
                 ? state.activeKitchenSvRef.get() : null;
         int kitchenBot = -1;
+        boolean kitchenVisible = false;
         if (kitchen != null && kitchenSv != null
                 && kitchen.isAttachedToWindow()
                 && kitchen.getVisibility() == View.VISIBLE
                 && kitchen.getHeight() > 0) {
-            int[] kLoc = state.tmpWinLoc;
-            kitchen.getLocationInWindow(kLoc);
-            kitchenBot = kLoc[1] + kitchen.getHeight();
+            int[] loc = state.tmpWinLoc;
+            int headerBot = state.activeKitchenFallbackTop;
+            View header = state.activeKitchenHeaderRef != null ? state.activeKitchenHeaderRef.get() : null;
+            if (header != null && header.isAttachedToWindow()
+                    && header.getVisibility() == View.VISIBLE && header.getHeight() > 0) {
+                header.getLocationInWindow(loc);
+                headerBot = loc[1] + header.getHeight();
+            }
+            kitchen.getLocationInWindow(loc);
+            kitchenBot = loc[1] + kitchen.getHeight();
+            float density = kitchen.getResources().getDisplayMetrics().density;
+            kitchenVisible = kitchenBot > headerBot + Math.round(2f * density);
         }
         for (Map.Entry<ViewGroup, ScrollRowSaved> e : state.scrollRowStates.entrySet()) {
             ViewGroup sv = e.getKey();
@@ -2272,10 +2302,12 @@ public final class ColorOs17KeyboardRuntime {
             int h = sv.getHeight();
             if (w <= 0 || h <= 0) continue;
             int clipTop = 0;
-            if (sv == kitchenSv && kitchenBot >= 0) {
+            boolean suppressTop = false;
+            if (sv == kitchenSv && kitchenVisible) {
                 int[] svLoc = state.tmpWinLoc;
                 sv.getLocationInWindow(svLoc);
                 clipTop = Math.max(0, Math.min(h, kitchenBot - svLoc[1]));
+                suppressTop = true;
             }
             if (s.lastClipTop != clipTop || s.lastClipW != w || s.lastClipH != h) {
                 sv.setClipBounds(new Rect(0, clipTop, w, h));
@@ -2283,6 +2315,7 @@ public final class ColorOs17KeyboardRuntime {
                 s.lastClipW = w;
                 s.lastClipH = h;
             }
+            state.scrollEdgeBlur.setTopClip(sv, clipTop, suppressTop);
         }
     }
 
@@ -2614,7 +2647,9 @@ public final class ColorOs17KeyboardRuntime {
             View decor,
             SessionState state,
             int navGapPx,
-            int desiredRootHeight) {
+            int liveGap,
+            int baseHeight,
+            float density) {
         if (state.sizedRootRef != null && state.sizedRootRef.get() != root) {
             restoreRootBottomHeight(state);
         }
@@ -2625,32 +2660,46 @@ public final class ColorOs17KeyboardRuntime {
             state.sizedRootRef = new WeakReference<>(root);
             state.origRootHeight = lp.height;
         }
+        int totalClearedPad = 0;
+        int newlyClearedPad = 0;
         int remainingPad = Math.max(0, navGapPx);
         android.view.ViewParent p = root.getParent();
         for (int depth = 0; depth < 12 && p instanceof ViewGroup vg && p != decor && remainingPad > 0; depth++) {
             int curPadBot = vg.getPaddingBottom();
-            if (curPadBot > 0) {
+            if (curPadBot > 0 || state.clearedAncestorPadBottoms.containsKey(vg)) {
                 if (!state.clearedAncestorPadBottoms.containsKey(vg)) {
                     state.clearedAncestorPadBottoms.put(vg, curPadBot);
                 }
                 int origPad = state.clearedAncestorPadBottoms.get(vg);
                 int padClear = Math.min(origPad, remainingPad);
                 int targetPadBot = origPad - padClear;
-                if (vg.getPaddingBottom() != targetPadBot) {
+                if (curPadBot != targetPadBot) {
                     vg.setPadding(vg.getPaddingLeft(), vg.getPaddingTop(), vg.getPaddingRight(), targetPadBot);
+                    newlyClearedPad += Math.max(0, curPadBot - targetPadBot);
                     changed = true;
                 }
+                totalClearedPad += padClear;
                 remainingPad -= padClear;
             }
             p = vg.getParent();
+        }
+        int minPanelH = Math.round(180f * density);
+        int effectiveGap = Math.max(0, Math.max(0, liveGap) - newlyClearedPad);
+        int desiredRootHeight;
+        if (state.qwertySpanFromBottom > minPanelH) {
+            desiredRootHeight = Math.min(
+                    decor.getHeight(),
+                    Math.max(minPanelH, state.qwertySpanFromBottom - effectiveGap));
+        } else {
+            desiredRootHeight = Math.min(decor.getHeight(), baseHeight + totalClearedPad);
         }
         if (desiredRootHeight > 0 && lp.height != desiredRootHeight) {
             lp.height = desiredRootHeight;
             root.setLayoutParams(lp);
             changed = true;
         }
-        if (state.extendedRootBottomPx != navGapPx) {
-            state.extendedRootBottomPx = navGapPx;
+        if (state.extendedRootBottomPx != totalClearedPad) {
+            state.extendedRootBottomPx = totalClearedPad;
             changed = true;
         }
         return changed;
@@ -2697,6 +2746,7 @@ public final class ColorOs17KeyboardRuntime {
         if (!state.scrollRowStates.isEmpty()) {
             for (Map.Entry<ViewGroup, ScrollRowSaved> e : state.scrollRowStates.entrySet()) {
                 restoreSingleScrollRow(e.getKey(), e.getValue(), true);
+                state.scrollEdgeBlur.setTopClip(e.getKey(), 0, false);
                 changed = true;
             }
             state.scrollRowStates.clear();
@@ -4645,6 +4695,7 @@ public final class ColorOs17KeyboardRuntime {
                 detachPreDraw(state);
                 restoreRootBottomHeight(state);
                 state.qwertyRootHeight = 0;
+                state.qwertySpanFromBottom = 0;
                 state.savedNavGapPx = 0;
             }
         };
@@ -4945,6 +4996,7 @@ public final class ColorOs17KeyboardRuntime {
         int origRootHeight;
         int extendedRootBottomPx;
         int qwertyRootHeight;
+        int qwertySpanFromBottom;
         int savedNavGapPx;
         int lastTrackedInputW;
 

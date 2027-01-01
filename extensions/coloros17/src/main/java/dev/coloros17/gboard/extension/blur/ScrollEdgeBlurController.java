@@ -110,6 +110,14 @@ public final class ScrollEdgeBlurController implements Choreographer.FrameCallba
         refreshTargets(entry, listView, true);
     }
 
+    public void setTopClip(ViewGroup listView, int clipTopPx, boolean suppressTopBlur) {
+        if (listView == null) return;
+        Entry entry = entries.get(listView);
+        if (entry != null) {
+            entry.drawable.setTopClip(clipTopPx, suppressTopBlur);
+        }
+    }
+
     public void updateStyleAll(int panelFillArgb, boolean enableBlur) {
         currentPanelFill = panelFillArgb;
         currentBlurEnabled = enableBlur;

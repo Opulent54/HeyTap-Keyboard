@@ -71,6 +71,8 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
     private float customBottomBandPx;
     private float topStrength;
     private float bottomStrength;
+    private int topClipPx;
+    private boolean suppressTopBlur;
     private boolean blurEnabled = true;
     private boolean capturing;
     private boolean renderNodeFailed;
@@ -107,6 +109,20 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
             customBottomBandPx = b;
             cachedTopSoftBand = -1;
             cachedBotSoftBand = -1;
+            invalidateSelf();
+        }
+    }
+
+    /**
+     * Enforces an explicit top clip inside this overlay drawable and optionally suppresses the
+     * top progressive blur band while a collapsible Emoji Kitchen AppBarLayout is visible above
+     * the scrollable list.
+     */
+    public void setTopClip(int clipPx, boolean suppressTop) {
+        int c = Math.max(0, clipPx);
+        if (c != topClipPx || suppressTop != suppressTopBlur) {
+            topClipPx = c;
+            suppressTopBlur = suppressTop;
             invalidateSelf();
         }
     }
@@ -169,8 +185,9 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         int h = host.getHeight();
         if (w <= 0 || h <= 0) return;
 
-        float effTopStrength = topStrength;
-        if (effTopStrength <= 0.002f && customTopBandPx > 0f && hasChildInTopBand(host, customTopBandPx, density)) {
+        float effTopStrength = suppressTopBlur ? 0f : topStrength;
+        if (!suppressTopBlur && effTopStrength <= 0.002f && customTopBandPx > 0f
+                && hasChildInTopBand(host, customTopBandPx, density)) {
             effTopStrength = 1f;
         }
         float effBottomStrength = bottomStrength;
@@ -200,6 +217,9 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         int savedScroll = canvas.save();
         try {
             canvas.translate(scrollX, scrollY);
+            if (topClipPx > 0) {
+                canvas.clipRect(0, Math.min(h, topClipPx), w, h);
+            }
 
             if (effTopStrength > 0.002f && topSoftBand > 1) {
                 if (useRenderNode) {
