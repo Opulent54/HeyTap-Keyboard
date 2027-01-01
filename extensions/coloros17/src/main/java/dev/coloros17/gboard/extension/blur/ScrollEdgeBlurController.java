@@ -50,6 +50,16 @@ public final class ScrollEdgeBlurController implements Choreographer.FrameCallba
     }
 
     public void attachOrUpdate(ViewGroup listView, int panelFillArgb, boolean enableBlur, float density) {
+        attachOrUpdate(listView, panelFillArgb, enableBlur, density, 0f, 0f);
+    }
+
+    public void attachOrUpdate(
+            ViewGroup listView,
+            int panelFillArgb,
+            boolean enableBlur,
+            float density,
+            float topBandPx,
+            float bottomBandPx) {
         if (listView == null || !listView.isAttachedToWindow()) return;
         currentPanelFill = panelFillArgb;
         currentBlurEnabled = enableBlur;
@@ -58,6 +68,7 @@ public final class ScrollEdgeBlurController implements Choreographer.FrameCallba
         if (entry == null) {
             ScrollEdgeBlurDrawable drawable = new ScrollEdgeBlurDrawable(listView, density);
             drawable.setStyle(panelFillArgb, enableBlur);
+            drawable.setBandHeights(topBandPx, bottomBandPx);
             try {
                 listView.setVerticalFadingEdgeEnabled(false);
                 listView.getOverlay().add(drawable);
@@ -79,6 +90,7 @@ public final class ScrollEdgeBlurController implements Choreographer.FrameCallba
             entries.put(listView, entry);
         } else {
             entry.drawable.setStyle(panelFillArgb, enableBlur);
+            entry.drawable.setBandHeights(topBandPx, bottomBandPx);
             if (entry.vto != listView.getViewTreeObserver()) {
                 detachScrollListener(entry);
                 ViewTreeObserver nextVto = listView.getViewTreeObserver();

@@ -30,11 +30,11 @@ import java.lang.ref.WeakReference;
  * Falls back gracefully to a smooth feathered glass-tint scrim on older APIs or software canvases.
  */
 public final class ScrollEdgeBlurDrawable extends Drawable {
-    private static final float BAND_SOFT_DP = 36f;
-    private static final float BAND_STRONG_DP = 20f;
-    private static final float BLUR_SOFT_DP = 4.5f;
-    private static final float BLUR_STRONG_DP = 12f;
-    private static final float MAX_BAND_HEIGHT_FRACTION = 0.24f;
+    private static final float BAND_SOFT_DP = 38f;
+    private static final float BAND_STRONG_DP = 22f;
+    private static final float BLUR_SOFT_DP = 5.5f;
+    private static final float BLUR_STRONG_DP = 14f;
+    private static final float MAX_BAND_HEIGHT_FRACTION = 0.36f;
 
     private final WeakReference<ViewGroup> hostRef;
     private final float density;
@@ -55,11 +55,16 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
 
     private int cachedW = -1;
     private int cachedH = -1;
-    private int cachedSoftBand = -1;
-    private int cachedStrongBand = -1;
+    private int cachedTopSoftBand = -1;
+    private int cachedTopStrongBand = -1;
+    private int cachedBotSoftBand = -1;
+    private int cachedBotStrongBand = -1;
     private int tintColor = 0;
     private int cachedTintColor = 0;
+    private boolean cachedUsedRenderNode;
 
+    private float customTopBandPx;
+    private float customBottomBandPx;
     private float topStrength;
     private float bottomStrength;
     private boolean blurEnabled = true;
@@ -82,6 +87,23 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         if (this.tintColor != panelFillArgb) {
             this.tintColor = panelFillArgb;
             this.cachedTintColor = 0; // force shader refresh
+        }
+    }
+
+    /**
+     * Sets custom top/bottom progressive blur band heights in pixels (pass {@code <= 0} to use
+     * the default edge height). Used when a floating header or bottom navigation bar overlaps the
+     * scrollable view so the blur spans the full floating row cleanly.
+     */
+    public void setBandHeights(float topBandPx, float bottomBandPx) {
+        float t = Math.max(0f, topBandPx);
+        float b = Math.max(0f, bottomBandPx);
+        if (Math.abs(t - customTopBandPx) > 1f || Math.abs(b - customBottomBandPx) > 1f) {
+            customTopBandPx = t;
+            customBottomBandPx = b;
+            cachedTopSoftBand = -1;
+            cachedBotSoftBand = -1;
+            invalidateSelf();
         }
     }
 
@@ -140,42 +162,52 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         int h = host.getHeight();
         if (w <= 0 || h <= 0) return;
 
-        int maxBand = Math.max(Math.round(14f * density), Math.round(h * MAX_BAND_HEIGHT_FRACTION));
-        int softBand = Math.min(maxBand, Math.round(BAND_SOFT_DP * density));
-        int strongBand = Math.min(softBand, Math.round(BAND_STRONG_DP * density));
-        if (softBand <= 1) return;
-
-        ensureShaders(w, h, softBand, strongBand);
-
-        int scrollX = host.getScrollX();
-        int scrollY = host.getScrollY();
+        int maxBand = Math.max(Math.round(16f * density), Math.round(h * MAX_BAND_HEIGHT_FRACTION));
+        int defaultSoft = Math.round(BAND_SOFT_DP * density);
+        int defaultStrong = Math.round(BAND_STRONG_DP * density);
+        int topSoftBand = Math.min(maxBand, customTopBandPx > 0f ? Math.round(customTopBandPx) : defaultSoft);
+        int topStrongBand = Math.min(topSoftBand,
+                customTopBandPx > 0f ? Math.round(topSoftBand * 0.68f) : defaultStrong);
+        int botSoftBand = Math.min(maxBand, customBottomBandPx > 0f ? Math.round(customBottomBandPx) : defaultSoft);
+        int botStrongBand = Math.min(botSoftBand,
+                customBottomBandPx > 0f ? Math.round(botSoftBand * 0.68f) : defaultStrong);
+        if (topSoftBand <= 1 && botSoftBand <= 1) return;
 
         boolean useRenderNode = blurEnabled
                 && !renderNodeFailed
                 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                 && canvas.isHardwareAccelerated();
 
+        ensureShaders(w, h, topSoftBand, topStrongBand, botSoftBand, botStrongBand, useRenderNode);
+
+        int scrollX = host.getScrollX();
+        int scrollY = host.getScrollY();
+
         int savedScroll = canvas.save();
         try {
             canvas.translate(scrollX, scrollY);
 
-            if (topStrength > 0.002f) {
+            if (topStrength > 0.002f && topSoftBand > 1) {
                 if (useRenderNode) {
-                    drawProgressiveBlurEdge(canvas, host, w, 0, softBand, strongBand,
+                    drawProgressiveBlurEdge(canvas, host, w, 0, topSoftBand, topStrongBand,
                             topStrength, true, scrollX, scrollY);
                 }
-                tintPaintTop.setAlpha(Math.round(255f * topStrength));
-                canvas.drawRect(0f, 0f, w, softBand, tintPaintTop);
+                if (tintPaintTop.getShader() != null) {
+                    tintPaintTop.setAlpha(Math.round(255f * topStrength));
+                    canvas.drawRect(0f, 0f, w, topSoftBand, tintPaintTop);
+                }
             }
 
-            if (bottomStrength > 0.002f) {
-                int botSoftTop = h - softBand;
+            if (bottomStrength > 0.002f && botSoftBand > 1) {
+                int botSoftTop = h - botSoftBand;
                 if (useRenderNode) {
-                    drawProgressiveBlurEdge(canvas, host, w, botSoftTop, softBand, strongBand,
+                    drawProgressiveBlurEdge(canvas, host, w, botSoftTop, botSoftBand, botStrongBand,
                             bottomStrength, false, scrollX, scrollY);
                 }
-                tintPaintBot.setAlpha(Math.round(255f * bottomStrength));
-                canvas.drawRect(0f, botSoftTop, w, h, tintPaintBot);
+                if (tintPaintBot.getShader() != null) {
+                    tintPaintBot.setAlpha(Math.round(255f * bottomStrength));
+                    canvas.drawRect(0f, botSoftTop, w, h, tintPaintBot);
+                }
             }
         } catch (Throwable ignored) {
             renderNodeFailed = true;
@@ -298,46 +330,62 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         if (botStrongNodeObj == null) botStrongNodeObj = new RenderNode("scroll-edge-bot-strong");
     }
 
-    private void ensureShaders(int w, int h, int softBand, int strongBand) {
+    private void ensureShaders(
+            int w,
+            int h,
+            int topSoftBand,
+            int topStrongBand,
+            int botSoftBand,
+            int botStrongBand,
+            boolean useRenderNode) {
         if (cachedW == w && cachedH == h
-                && cachedSoftBand == softBand
-                && cachedStrongBand == strongBand
-                && cachedTintColor == tintColor) {
+                && cachedTopSoftBand == topSoftBand
+                && cachedTopStrongBand == topStrongBand
+                && cachedBotSoftBand == botSoftBand
+                && cachedBotStrongBand == botStrongBand
+                && cachedTintColor == tintColor
+                && cachedUsedRenderNode == useRenderNode) {
             return;
         }
         cachedW = w;
         cachedH = h;
-        cachedSoftBand = softBand;
-        cachedStrongBand = strongBand;
+        cachedTopSoftBand = topSoftBand;
+        cachedTopStrongBand = topStrongBand;
+        cachedBotSoftBand = botSoftBand;
+        cachedBotStrongBand = botStrongBand;
         cachedTintColor = tintColor;
+        cachedUsedRenderNode = useRenderNode;
 
         // Smooth cubic-like DST_IN alpha masks for progressive feathering.
         int[] topMask = new int[]{
                 Color.argb(255, 255, 255, 255),
-                Color.argb(180, 255, 255, 255),
-                Color.argb(72, 255, 255, 255),
+                Color.argb(200, 255, 255, 255),
+                Color.argb(82, 255, 255, 255),
                 Color.argb(0, 255, 255, 255)
         };
         int[] botMask = new int[]{
                 Color.argb(0, 255, 255, 255),
-                Color.argb(72, 255, 255, 255),
-                Color.argb(180, 255, 255, 255),
+                Color.argb(82, 255, 255, 255),
+                Color.argb(200, 255, 255, 255),
                 Color.argb(255, 255, 255, 255)
         };
-        float[] stops = new float[]{0f, 0.35f, 0.72f, 1f};
+        float[] stops = new float[]{0f, 0.40f, 0.74f, 1f};
 
-        maskPaintTopSoft.setShader(new LinearGradient(0f, 0f, 0f, softBand, topMask, stops, Shader.TileMode.CLAMP));
-        maskPaintTopStrong.setShader(new LinearGradient(0f, 0f, 0f, strongBand, topMask, stops, Shader.TileMode.CLAMP));
-        maskPaintBotSoft.setShader(new LinearGradient(0f, 0f, 0f, softBand, botMask, stops, Shader.TileMode.CLAMP));
-        maskPaintBotStrong.setShader(new LinearGradient(0f, 0f, 0f, strongBand, botMask, stops, Shader.TileMode.CLAMP));
+        maskPaintTopSoft.setShader(new LinearGradient(0f, 0f, 0f, Math.max(1, topSoftBand), topMask, stops, Shader.TileMode.CLAMP));
+        maskPaintTopStrong.setShader(new LinearGradient(0f, 0f, 0f, Math.max(1, topStrongBand), topMask, stops, Shader.TileMode.CLAMP));
+        maskPaintBotSoft.setShader(new LinearGradient(0f, 0f, 0f, Math.max(1, botSoftBand), botMask, stops, Shader.TileMode.CLAMP));
+        maskPaintBotStrong.setShader(new LinearGradient(0f, 0f, 0f, Math.max(1, botStrongBand), botMask, stops, Shader.TileMode.CLAMP));
 
-        // Subtle matching glass-tint feather so high-contrast emojis/text dissolve seamlessly into edges.
+        // Keep tint ultra-light when real GPU RenderNode blur is active so no black band appears
+        // behind the floating top/bottom icons and labels.
         int r = Color.red(tintColor);
         int g = Color.green(tintColor);
         int b = Color.blue(tintColor);
-        int peakA = Math.max(24, Math.min(132, Math.round(Color.alpha(tintColor) * 0.58f)));
+        int peakA = useRenderNode
+                ? Math.min(20, Math.round(Color.alpha(tintColor) * 0.12f))
+                : Math.min(72, Math.round(Color.alpha(tintColor) * 0.36f));
         int midA = Math.round(peakA * 0.42f);
-        int softA = Math.round(peakA * 0.12f);
+        int softA = Math.round(peakA * 0.10f);
 
         int[] topTint = new int[]{
                 Color.argb(peakA, r, g, b),
@@ -351,8 +399,12 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
                 Color.argb(midA, r, g, b),
                 Color.argb(peakA, r, g, b)
         };
-        tintPaintTop.setShader(new LinearGradient(0f, 0f, 0f, softBand, topTint, stops, Shader.TileMode.CLAMP));
-        tintPaintBot.setShader(new LinearGradient(0f, h - softBand, 0f, h, botTint, stops, Shader.TileMode.CLAMP));
+        tintPaintTop.setShader(peakA > 0
+                ? new LinearGradient(0f, 0f, 0f, Math.max(1, topSoftBand), topTint, stops, Shader.TileMode.CLAMP)
+                : null);
+        tintPaintBot.setShader(peakA > 0
+                ? new LinearGradient(0f, h - Math.max(1, botSoftBand), 0f, h, botTint, stops, Shader.TileMode.CLAMP)
+                : null);
     }
 
     @Override

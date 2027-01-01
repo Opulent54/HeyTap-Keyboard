@@ -983,7 +983,8 @@ public final class ColorOs17KeyboardRuntime {
         }
         Object rawTag = view.getTag();
         if (rawTag instanceof String tag) {
-            if (tag.equals(".keyboard-header-area") && view.getHeight() > 0 && view.getHeight() < 320) {
+            if ((tag.equals(".keyboard-header-area") || tag.startsWith(".keyboard-header-area."))
+                    && view.getHeight() > 0 && view.getHeight() < Math.round(120f * density)) {
                 state.mainHeaderArea = new WeakReference<>(view);
             }
             if (tag.equals(".keyboard-body-area") || tag.startsWith(".keyboard-body-area.")) {
@@ -1457,17 +1458,461 @@ public final class ColorOs17KeyboardRuntime {
         if (!cfg.enabled || !cfg.spacebarWaveformEnabled) {
             SpacebarRamblerController.get().reset();
         }
+        boolean hasVisibleSpacebar = hasVisibleKind(state, KIND_SPACE_KEY);
+        boolean isFullScrollPanel = cfg.enabled && !hasVisibleSpacebar && !state.scrollablePanels.isEmpty();
         state.scrollEdgeBlur.detachMissingOrDetached();
-        if (cfg.enabled && !state.scrollablePanels.isEmpty()) {
+        if (isFullScrollPanel) {
             boolean enableScrollBlur = cfg.effectiveBlur(root.getContext());
-            for (int i = 0, n = state.scrollablePanels.size(); i < n; i++) {
-                ViewGroup sv = state.scrollablePanels.get(i).get();
-                if (sv != null && sv.isAttachedToWindow() && sv.getVisibility() == View.VISIBLE) {
-                    state.scrollEdgeBlur.attachOrUpdate(sv, palette.panelFill, enableScrollBlur, density);
+            layoutChanged |= applyFloatingScrollPanelBleed(
+                    root, state, palette.panelFill, enableScrollBlur, density);
+        } else {
+            layoutChanged |= restoreFloatingScrollBleed(state);
+            if (cfg.enabled && !state.scrollablePanels.isEmpty()) {
+                boolean enableScrollBlur = cfg.effectiveBlur(root.getContext());
+                for (int i = 0, n = state.scrollablePanels.size(); i < n; i++) {
+                    ViewGroup sv = state.scrollablePanels.get(i).get();
+                    if (sv != null && sv.isAttachedToWindow() && sv.getVisibility() == View.VISIBLE) {
+                        state.scrollEdgeBlur.attachOrUpdate(sv, palette.panelFill, enableScrollBlur, density);
+                    }
                 }
             }
         }
         return layoutChanged;
+    }
+
+    private static boolean hasVisibleKind(SessionState state, int kind) {
+        for (int i = 0, n = state.targets.size(); i < n; i++) {
+            TaggedTarget t = state.targets.get(i);
+            if (t.kind != kind) continue;
+            View v = t.view.get();
+            if (v != null && v.isAttachedToWindow() && v.getVisibility() == View.VISIBLE
+                    && v.getWidth() > 0 && v.getHeight() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Extends primary vertical scrollable panels (Emoji, Stickers, GIFs, Emoticons, Clipboard)
+     * upward behind the floating header row and downward behind the floating bottom dismiss/nav
+     * bar so no solid black bars cut off scrolling content. Header/footer icons, pills, and labels
+     * are lifted above the list while initial/final scroll padding preserves resting item placement.
+     */
+    private static boolean applyFloatingScrollPanelBleed(
+            View root,
+            SessionState state,
+            int panelFillArgb,
+            boolean enableScrollBlur,
+            float density) {
+        int rootW = root.getWidth();
+        int rootH = root.getHeight();
+        if (rootW <= 0 || rootH <= 0) return false;
+
+        android.view.Window window = ColorOs17BlurController.resolveWindow(state.observedInputView);
+        View decor = window != null ? window.peekDecorView() : null;
+        if (decor == null || !decor.isAttachedToWindow() || decor.getHeight() <= 0) {
+            decor = state.observedInputView;
+        }
+        if (decor == null || !decor.isAttachedToWindow() || decor.getHeight() <= 0) {
+            return false;
+        }
+
+        int[] decorLoc = new int[2];
+        int[] rootLoc = new int[2];
+        decor.getLocationInWindow(decorLoc);
+        root.getLocationInWindow(rootLoc);
+        int decorBot = decorLoc[1] + decor.getHeight();
+        int rootTop = rootLoc[1];
+        int currentRootBot = rootTop + rootH;
+
+        boolean changed = false;
+        int maxRootExtend = Math.round(96f * density);
+        int maxTopOverlap = Math.round(112f * density);
+        int maxBotOverlap = Math.round(140f * density);
+        int maxFloatH = Math.round(120f * density);
+        float floatZ = 12f * density;
+        float bandPadPx = 16f * density;
+
+        // 1. Expand docked expression/clipboard keyboardRoot downward behind the nav/dismiss bar.
+        int prevRootExtend = (state.extendedRootRef != null && state.extendedRootRef.get() == root)
+                ? state.extendedRootBottomPx : 0;
+        int rawRootBotGap = (decorBot - currentRootBot) + prevRootExtend;
+        boolean rootJustChanged = false;
+        if (rawRootBotGap > 0 && rawRootBotGap <= maxRootExtend) {
+            if (prevRootExtend != rawRootBotGap) {
+                rootJustChanged = applyRootBottomExtension(root, state, rawRootBotGap);
+                changed |= rootJustChanged;
+            }
+        } else if (prevRootExtend > 0) {
+            rootJustChanged = restoreRootBottomExtension(state);
+            changed |= rootJustChanged;
+        }
+
+        // Unclip ancestors between root and decor so extended bottom content renders cleanly.
+        if (state.extendedRootBottomPx > 0) {
+            android.view.ViewParent p = root.getParent();
+            for (int depth = 0; depth < 8 && p instanceof ViewGroup vg && p != decor; depth++) {
+                unclipViewGroup(vg, state);
+                p = vg.getParent();
+            }
+        }
+
+        // Wait one layout pass after expanding/restoring root so child bounds settle accurately.
+        if (rootJustChanged) {
+            return true;
+        }
+
+        int safeNavBot = decorBot - state.extendedRootBottomPx;
+
+        // 2. Extend each primary full-height scrollable panel behind floating header & bottom rows.
+        int minPrimaryW = Math.round(rootW * 0.65f);
+        int minPrimaryH = Math.round(rootH * 0.35f);
+        Map<ViewGroup, Boolean> activePanels = new IdentityHashMap<>();
+        int[] svLoc = new int[2];
+        int[] sibLoc = new int[2];
+
+        for (int i = 0, n = state.scrollablePanels.size(); i < n; i++) {
+            ViewGroup sv = state.scrollablePanels.get(i).get();
+            if (sv == null || !sv.isAttachedToWindow() || sv.getVisibility() != View.VISIBLE) {
+                continue;
+            }
+            ScrollBleedSaved saved = state.scrollBleedStates.get(sv);
+            int prevTop = saved != null ? saved.appliedTop : 0;
+            int prevBot = saved != null ? saved.appliedBottom : 0;
+            int unbledH = sv.getHeight() - prevTop - prevBot;
+            boolean isPrimary = sv.getWidth() >= minPrimaryW && unbledH >= minPrimaryH
+                    && sv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams;
+            if (!isPrimary) {
+                state.scrollEdgeBlur.attachOrUpdate(sv, panelFillArgb, enableScrollBlur, density, 0f, 0f);
+                continue;
+            }
+
+            sv.getLocationInWindow(svLoc);
+            int unbledTop = svLoc[1] + prevTop;
+            int unbledBot = svLoc[1] + sv.getHeight() - prevBot;
+
+            int topOverlap = clampInt(unbledTop - rootTop, 0, maxTopOverlap);
+            int targetBot = (state.extendedRootBottomPx <= 0 && decorBot - (rootTop + rootH) > maxRootExtend)
+                    ? (rootTop + rootH)
+                    : decorBot;
+            int botMarginOverlap = clampInt(targetBot - unbledBot, 0, maxBotOverlap);
+            int safeContentBot = Math.min(unbledBot, safeNavBot);
+            int effectiveBot = Math.min(targetBot, unbledBot + botMarginOverlap);
+            int botPadOverlap = clampInt(effectiveBot - safeContentBot, 0, maxBotOverlap);
+
+            activePanels.put(sv, Boolean.TRUE);
+            if (saved == null) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) sv.getLayoutParams();
+                saved = new ScrollBleedSaved(
+                        mlp.topMargin, mlp.bottomMargin, mlp.height,
+                        sv.getPaddingLeft(), sv.getPaddingTop(), sv.getPaddingRight(), sv.getPaddingBottom(),
+                        sv.getClipToPadding(), sv.getClipChildren());
+                state.scrollBleedStates.put(sv, saved);
+            }
+
+            boolean needMarginUpdate = (topOverlap != saved.appliedTop || botMarginOverlap != saved.appliedBottom);
+            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) sv.getLayoutParams();
+            int desiredTopMargin = saved.origTopMargin - topOverlap;
+            int desiredBotMargin = saved.origBottomMargin - botMarginOverlap;
+            int desiredHeight = saved.origHeight > 0
+                    ? saved.origHeight + topOverlap + botMarginOverlap
+                    : saved.origHeight;
+            if (mlp.topMargin != desiredTopMargin
+                    || mlp.bottomMargin != desiredBotMargin
+                    || (saved.origHeight > 0 && mlp.height != desiredHeight)) {
+                mlp.topMargin = desiredTopMargin;
+                mlp.bottomMargin = desiredBotMargin;
+                if (saved.origHeight > 0) {
+                    mlp.height = desiredHeight;
+                }
+                sv.setLayoutParams(mlp);
+                needMarginUpdate = true;
+            }
+
+            int desiredPadTop = saved.origPadTop + topOverlap;
+            int desiredPadBot = saved.origPadBottom + botPadOverlap;
+            if (sv.getPaddingTop() != desiredPadTop
+                    || sv.getPaddingBottom() != desiredPadBot
+                    || sv.getPaddingLeft() != saved.origPadLeft
+                    || sv.getPaddingRight() != saved.origPadRight) {
+                sv.setPadding(saved.origPadLeft, desiredPadTop, saved.origPadRight, desiredPadBot);
+                needMarginUpdate = true;
+            }
+            if (sv.getClipToPadding()) sv.setClipToPadding(false);
+            if (sv.getClipChildren()) sv.setClipChildren(false);
+            saved.appliedTop = topOverlap;
+            saved.appliedBottom = botMarginOverlap;
+            if (needMarginUpdate) {
+                changed = true;
+            }
+
+            // Ensure the scrolling container itself has no opaque black backing over blurred glass.
+            clearNonGlassBackground(sv, state);
+
+            // Unclip ancestors up to root and float any header/footer sibling rows above the blur.
+            View cur = sv;
+            for (int depth = 0; depth < 12 && cur != null && cur != root; depth++) {
+                android.view.ViewParent parentObj = cur.getParent();
+                if (!(parentObj instanceof ViewGroup parent)) break;
+                unclipViewGroup(parent, state);
+                if (parent != root) {
+                    clearNonGlassContainerBackground(parent, state);
+                }
+                for (int j = 0, c = parent.getChildCount(); j < c; j++) {
+                    View sib = parent.getChildAt(j);
+                    if (sib == cur || sib.getVisibility() != View.VISIBLE
+                            || sib.getWidth() <= 0 || sib.getHeight() <= 0
+                            || sib.getHeight() > maxFloatH) {
+                        continue;
+                    }
+                    sib.getLocationInWindow(sibLoc);
+                    int sibTop = sibLoc[1];
+                    int sibBot = sibTop + sib.getHeight();
+                    boolean inHeaderZone = topOverlap > 0 && sibBot <= unbledTop + 4;
+                    boolean inFooterZone = botPadOverlap > 0 && sibTop >= safeContentBot - 4;
+                    if (inHeaderZone || inFooterZone) {
+                        liftFloatingView(sib, floatZ, state);
+                        clearNonGlassContainerBackground(sib, state);
+                    }
+                }
+                cur = parent;
+            }
+
+            float topBand = topOverlap > 0 ? topOverlap + bandPadPx : 0f;
+            float botBand = botPadOverlap > 0 ? botPadOverlap + bandPadPx : 0f;
+            state.scrollEdgeBlur.attachOrUpdate(
+                    sv, panelFillArgb, enableScrollBlur, density, topBand, botBand);
+        }
+
+        // Also float any tagged header/footer views inside root that might not be direct ancestor siblings.
+        View header = state.mainHeaderArea != null ? state.mainHeaderArea.get() : null;
+        if (header != null && header.isAttachedToWindow() && header.getVisibility() == View.VISIBLE) {
+            liftFloatingView(header, floatZ, state);
+            clearNonGlassContainerBackground(header, state);
+        }
+
+        // Restore any previously bled panels that are no longer active/visible in this pass.
+        java.util.Iterator<Map.Entry<ViewGroup, ScrollBleedSaved>> it =
+                state.scrollBleedStates.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<ViewGroup, ScrollBleedSaved> entry = it.next();
+            ViewGroup sv = entry.getKey();
+            if (!activePanels.containsKey(sv)) {
+                restoreSingleScrollBleed(sv, entry.getValue());
+                it.remove();
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private static boolean applyRootBottomExtension(View root, SessionState state, int extendPx) {
+        if (state.extendedRootRef != null && state.extendedRootRef.get() != root) {
+            restoreRootBottomExtension(state);
+        }
+        boolean changed = false;
+        if (state.extendedRootRef == null || state.extendedRootRef.get() != root) {
+            state.extendedRootRef = new WeakReference<>(root);
+            ViewGroup.LayoutParams rawLp = root.getLayoutParams();
+            if (rawLp instanceof ViewGroup.MarginLayoutParams mlp) {
+                state.origRootBottomMargin = mlp.bottomMargin;
+                state.origRootHeight = mlp.height;
+            } else {
+                state.origRootBottomMargin = 0;
+                state.origRootHeight = rawLp != null ? rawLp.height : ViewGroup.LayoutParams.WRAP_CONTENT;
+            }
+            if (root.getParent() instanceof ViewGroup parent) {
+                state.extendedRootParentRef = new WeakReference<>(parent);
+                state.origRootParentPadBottom = parent.getPaddingBottom();
+            } else {
+                state.extendedRootParentRef = null;
+                state.origRootParentPadBottom = 0;
+            }
+            state.rootParentPadCleared = false;
+        }
+
+        int remainingExtend = extendPx;
+        ViewGroup parent = state.extendedRootParentRef != null ? state.extendedRootParentRef.get() : null;
+        if (parent != null && state.origRootParentPadBottom > 0) {
+            int padClear = Math.min(state.origRootParentPadBottom, remainingExtend);
+            int targetPadBot = state.origRootParentPadBottom - padClear;
+            if (parent.getPaddingBottom() != targetPadBot) {
+                parent.setPadding(
+                        parent.getPaddingLeft(), parent.getPaddingTop(),
+                        parent.getPaddingRight(), targetPadBot);
+                changed = true;
+            }
+            state.rootParentPadCleared = padClear > 0;
+            remainingExtend -= padClear;
+        }
+
+        ViewGroup.LayoutParams rawLp = root.getLayoutParams();
+        if (rawLp instanceof ViewGroup.MarginLayoutParams mlp) {
+            int targetBotMargin = state.origRootBottomMargin - remainingExtend;
+            int targetHeight = state.origRootHeight > 0
+                    ? state.origRootHeight + extendPx
+                    : state.origRootHeight;
+            if (mlp.bottomMargin != targetBotMargin
+                    || (state.origRootHeight > 0 && mlp.height != targetHeight)) {
+                mlp.bottomMargin = targetBotMargin;
+                if (state.origRootHeight > 0) {
+                    mlp.height = targetHeight;
+                }
+                root.setLayoutParams(mlp);
+                changed = true;
+            }
+        }
+        if (state.extendedRootBottomPx != extendPx) {
+            state.extendedRootBottomPx = extendPx;
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static boolean restoreRootBottomExtension(SessionState state) {
+        boolean changed = false;
+        ViewGroup parent = state.extendedRootParentRef != null ? state.extendedRootParentRef.get() : null;
+        if (parent != null && state.rootParentPadCleared) {
+            try {
+                if (parent.getPaddingBottom() != state.origRootParentPadBottom) {
+                    parent.setPadding(
+                            parent.getPaddingLeft(), parent.getPaddingTop(),
+                            parent.getPaddingRight(), state.origRootParentPadBottom);
+                    changed = true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        View root = state.extendedRootRef != null ? state.extendedRootRef.get() : null;
+        if (root != null && state.extendedRootBottomPx > 0) {
+            try {
+                ViewGroup.LayoutParams rawLp = root.getLayoutParams();
+                if (rawLp instanceof ViewGroup.MarginLayoutParams mlp) {
+                    if (mlp.bottomMargin != state.origRootBottomMargin
+                            || (state.origRootHeight > 0 && mlp.height != state.origRootHeight)) {
+                        mlp.bottomMargin = state.origRootBottomMargin;
+                        if (state.origRootHeight > 0) {
+                            mlp.height = state.origRootHeight;
+                        }
+                        root.setLayoutParams(mlp);
+                        changed = true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        state.extendedRootRef = null;
+        state.extendedRootParentRef = null;
+        state.origRootBottomMargin = 0;
+        state.origRootHeight = 0;
+        state.origRootParentPadBottom = 0;
+        state.extendedRootBottomPx = 0;
+        state.rootParentPadCleared = false;
+        return changed;
+    }
+
+    private static boolean restoreFloatingScrollBleed(SessionState state) {
+        boolean changed = false;
+        if (!state.scrollBleedStates.isEmpty()) {
+            for (Map.Entry<ViewGroup, ScrollBleedSaved> e : state.scrollBleedStates.entrySet()) {
+                restoreSingleScrollBleed(e.getKey(), e.getValue());
+                changed = true;
+            }
+            state.scrollBleedStates.clear();
+        }
+        if (!state.unclippedAncestors.isEmpty()) {
+            for (Map.Entry<ViewGroup, ClipSaved> e : state.unclippedAncestors.entrySet()) {
+                try {
+                    ViewGroup vg = e.getKey();
+                    ClipSaved cs = e.getValue();
+                    vg.setClipChildren(cs.origClipChildren);
+                    vg.setClipToPadding(cs.origClipToPadding);
+                } catch (Throwable ignored) {
+                }
+            }
+            state.unclippedAncestors.clear();
+        }
+        if (!state.liftedFloatingViews.isEmpty()) {
+            for (Map.Entry<View, Float> e : state.liftedFloatingViews.entrySet()) {
+                try {
+                    e.getKey().setTranslationZ(e.getValue());
+                } catch (Throwable ignored) {
+                }
+            }
+            state.liftedFloatingViews.clear();
+        }
+        changed |= restoreRootBottomExtension(state);
+        return changed;
+    }
+
+    private static void restoreSingleScrollBleed(ViewGroup sv, ScrollBleedSaved s) {
+        if (sv == null || s == null) return;
+        try {
+            if (sv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp) {
+                if (mlp.topMargin != s.origTopMargin
+                        || mlp.bottomMargin != s.origBottomMargin
+                        || (s.origHeight > 0 && mlp.height != s.origHeight)) {
+                    mlp.topMargin = s.origTopMargin;
+                    mlp.bottomMargin = s.origBottomMargin;
+                    if (s.origHeight > 0) {
+                        mlp.height = s.origHeight;
+                    }
+                    sv.setLayoutParams(mlp);
+                }
+            }
+            sv.setPadding(s.origPadLeft, s.origPadTop, s.origPadRight, s.origPadBottom);
+            sv.setClipToPadding(s.origClipToPadding);
+            sv.setClipChildren(s.origClipChildren);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void unclipViewGroup(ViewGroup vg, SessionState state) {
+        if (vg == null) return;
+        if (!state.unclippedAncestors.containsKey(vg)) {
+            state.unclippedAncestors.put(vg, new ClipSaved(vg.getClipChildren(), vg.getClipToPadding()));
+        }
+        if (vg.getClipChildren()) vg.setClipChildren(false);
+        if (vg.getClipToPadding()) vg.setClipToPadding(false);
+    }
+
+    private static void liftFloatingView(View v, float targetZ, SessionState state) {
+        if (v == null) return;
+        if (!state.liftedFloatingViews.containsKey(v)) {
+            state.liftedFloatingViews.put(v, v.getTranslationZ());
+        }
+        if (v.getTranslationZ() < targetZ) {
+            v.setTranslationZ(targetZ);
+        }
+    }
+
+    private static void clearNonGlassBackground(View v, SessionState state) {
+        Drawable bg = v.getBackground();
+        if (bg == null || bg instanceof CouiGlassKeyDrawable || bg instanceof CouiActionKeyDrawable) return;
+        if (bg instanceof ColorDrawable cd && cd.getColor() == Color.TRANSPARENT) return;
+        if (!state.originalSurfaceBackgrounds.containsKey(v)) {
+            state.originalSurfaceBackgrounds.put(v, bg);
+        }
+        v.setBackgroundColor(Color.TRANSPARENT);
+    }
+
+    private static void clearNonGlassContainerBackground(View v, SessionState state) {
+        if (!(v instanceof ViewGroup)) return;
+        if (v.isClickable() || isSoftKeyWrapper(v)) return;
+        Object rawTag = v.getTag();
+        if (rawTag instanceof String tag) {
+            if (hasToken(tag, ".expression-search-box")
+                    || hasToken(tag, ".bg-chip-item-suggestion")
+                    || hasToken(tag, ".keyboard-clipboard-item")) {
+                return;
+            }
+        }
+        clearNonGlassBackground(v, state);
+    }
+
+    private static int clampInt(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     private static boolean applyRootTopBreathingRoom(View root, float density, SessionState state) {
@@ -2987,6 +3432,7 @@ public final class ColorOs17KeyboardRuntime {
         SpacebarRamblerController.get().reset();
         removeBarLayoutListener(state);
         state.blurController.clearAll();
+        restoreFloatingScrollBleed(state);
 
         for (Map.Entry<View, Rect> e : state.originalPaddings.entrySet()) {
             try {
@@ -3140,6 +3586,51 @@ public final class ColorOs17KeyboardRuntime {
         }
     }
 
+    private static final class ScrollBleedSaved {
+        final int origTopMargin;
+        final int origBottomMargin;
+        final int origHeight;
+        final int origPadLeft;
+        final int origPadTop;
+        final int origPadRight;
+        final int origPadBottom;
+        final boolean origClipToPadding;
+        final boolean origClipChildren;
+        int appliedTop;
+        int appliedBottom;
+
+        ScrollBleedSaved(
+                int origTopMargin,
+                int origBottomMargin,
+                int origHeight,
+                int origPadLeft,
+                int origPadTop,
+                int origPadRight,
+                int origPadBottom,
+                boolean origClipToPadding,
+                boolean origClipChildren) {
+            this.origTopMargin = origTopMargin;
+            this.origBottomMargin = origBottomMargin;
+            this.origHeight = origHeight;
+            this.origPadLeft = origPadLeft;
+            this.origPadTop = origPadTop;
+            this.origPadRight = origPadRight;
+            this.origPadBottom = origPadBottom;
+            this.origClipToPadding = origClipToPadding;
+            this.origClipChildren = origClipChildren;
+        }
+    }
+
+    private static final class ClipSaved {
+        final boolean origClipChildren;
+        final boolean origClipToPadding;
+
+        ClipSaved(boolean origClipChildren, boolean origClipToPadding) {
+            this.origClipChildren = origClipChildren;
+            this.origClipToPadding = origClipToPadding;
+        }
+    }
+
     private static final class SessionState {
         final ColorOs17BlurController blurController = new ColorOs17BlurController();
         final ScrollEdgeBlurController scrollEdgeBlur = new ScrollEdgeBlurController();
@@ -3147,6 +3638,9 @@ public final class ColorOs17KeyboardRuntime {
         final List<WeakReference<View>> wrapperClearTargets = new ArrayList<>(8);
         final List<WeakReference<View>> bodyAreas = new ArrayList<>(4);
         final List<WeakReference<ViewGroup>> scrollablePanels = new ArrayList<>(4);
+        final Map<ViewGroup, ScrollBleedSaved> scrollBleedStates = new IdentityHashMap<>();
+        final Map<ViewGroup, ClipSaved> unclippedAncestors = new IdentityHashMap<>();
+        final Map<View, Float> liftedFloatingViews = new IdentityHashMap<>();
         final Map<View, Rect> originalPaddings = new IdentityHashMap<>();
         final Map<View, Float> originalAlphas = new IdentityHashMap<>();
         final Map<View, ColorStateList> originalBackgroundTints = new IdentityHashMap<>();
@@ -3169,6 +3663,13 @@ public final class ColorOs17KeyboardRuntime {
         View.OnLayoutChangeListener barLayoutListener;
         WeakReference<ViewGroup> accessPointsBar;
         WeakReference<View> mainHeaderArea;
+        WeakReference<View> extendedRootRef;
+        WeakReference<ViewGroup> extendedRootParentRef;
+        int origRootBottomMargin;
+        int origRootHeight;
+        int origRootParentPadBottom;
+        int extendedRootBottomPx;
+        boolean rootParentPadCleared;
 
         ViewTreeObserver vto;
         ViewTreeObserver.OnPreDrawListener preDrawListener;

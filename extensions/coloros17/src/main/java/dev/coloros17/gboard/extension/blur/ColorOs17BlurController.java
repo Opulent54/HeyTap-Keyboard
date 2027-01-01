@@ -184,6 +184,7 @@ public final class ColorOs17BlurController {
                 ViewGroup targetParent = null;
                 int stripTop = -1;
                 int stripHeight = 0;
+                boolean rootCoversNav = false;
                 if (window != null) {
                     View decor = window.peekDecorView();
                     if (decor instanceof ViewGroup decorGroup && decor.isAttachedToWindow()) {
@@ -192,10 +193,12 @@ public final class ColorOs17BlurController {
                             targetParent = decorGroup;
                             stripTop = decorTop;
                             stripHeight = decor.getHeight() - decorTop;
+                        } else if (isRootCoveringBottom(decor, keyboardRoot)) {
+                            rootCoversNav = true;
                         }
                     }
                 }
-                if (targetParent == null && inputView instanceof ViewGroup inputGroup) {
+                if (!rootCoversNav && targetParent == null && inputView instanceof ViewGroup inputGroup) {
                     int inputTop = resolveDockedNavStripTop(inputView, keyboardRoot, density);
                     if (inputTop >= 0) {
                         targetParent = inputGroup;
@@ -211,10 +214,11 @@ public final class ColorOs17BlurController {
                     clearNavigationStrip();
                     navStripJoined = false;
                 }
-                boolean stripOwnsGlass = navStripJoined
+                boolean stripOwnsGlass = rootCoversNav
+                        || (navStripJoined
                         && navStripView != null
                         && navStripView.isAttachedToWindow()
-                        && (navRawBlurDrawable != null || !wantBlur);
+                        && (navRawBlurDrawable != null || !wantBlur));
                 if (window != null) {
                     applyWindowNavBarStyle(
                             window,
@@ -291,6 +295,7 @@ public final class ColorOs17BlurController {
         ViewGroup expectedParent = null;
         int expectedTop = -1;
         int expectedHeight = 0;
+        boolean rootCoversNav = false;
         if (window != null) {
             View decor = window.peekDecorView();
             if (decor instanceof ViewGroup decorGroup && decor.isAttachedToWindow()) {
@@ -299,16 +304,21 @@ public final class ColorOs17BlurController {
                     expectedParent = decorGroup;
                     expectedTop = decorTop;
                     expectedHeight = decor.getHeight() - decorTop;
+                } else if (isRootCoveringBottom(decor, keyboardRoot)) {
+                    rootCoversNav = true;
                 }
             }
         }
-        if (expectedParent == null && inputView instanceof ViewGroup inputGroup) {
+        if (!rootCoversNav && expectedParent == null && inputView instanceof ViewGroup inputGroup) {
             int inputTop = resolveDockedNavStripTop(inputView, keyboardRoot, density);
             if (inputTop >= 0) {
                 expectedParent = inputGroup;
                 expectedTop = inputTop;
                 expectedHeight = inputView.getHeight() - inputTop;
             }
+        }
+        if (rootCoversNav) {
+            return !navStripJoined && navStripView == null && appliedNavBarColor == Color.TRANSPARENT;
         }
 
         if (expectedParent != null && expectedHeight > 0) {
@@ -510,6 +520,18 @@ public final class ColorOs17BlurController {
         int belowRoot = hostH - rootBottomInHost;
         // Anchor strictly below keyboardRoot so the strip never overlaps bottom-row keys.
         return (belowRoot > 0 && belowRoot <= maxNav && rootBottomInHost >= 0) ? rootBottomInHost : -1;
+    }
+
+    private static boolean isRootCoveringBottom(View host, View keyboardRoot) {
+        if (host == null || keyboardRoot == null) return false;
+        int hostH = host.getHeight();
+        if (hostH <= 0 || keyboardRoot.getHeight() <= 0) return false;
+        int[] hostLoc = new int[2];
+        int[] rootLoc = new int[2];
+        host.getLocationInWindow(hostLoc);
+        keyboardRoot.getLocationInWindow(rootLoc);
+        int rootBottomInHost = (rootLoc[1] - hostLoc[1]) + keyboardRoot.getHeight();
+        return rootBottomInHost >= hostH - 2;
     }
 
     private boolean updateNavigationStrip(
