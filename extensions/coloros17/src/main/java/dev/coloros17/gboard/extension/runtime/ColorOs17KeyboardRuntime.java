@@ -1459,6 +1459,15 @@ public final class ColorOs17KeyboardRuntime {
             SpacebarRamblerController.get().reset();
         }
         boolean hasVisibleSpacebar = hasVisibleKind(state, KIND_SPACE_KEY);
+        if (state.lastTrackedInputW != state.observedInputView.getWidth()) {
+            state.lastTrackedInputW = state.observedInputView.getWidth();
+            state.qwertyRootHeight = 0;
+            state.savedNavGapPx = 0;
+        }
+        if (hasVisibleSpacebar && state.extendedRootBottomPx == 0
+                && root.getHeight() > Math.round(180f * density)) {
+            state.qwertyRootHeight = root.getHeight();
+        }
         boolean isFullScrollPanel = cfg.enabled && !hasVisibleSpacebar && !state.scrollablePanels.isEmpty();
         state.scrollEdgeBlur.detachMissingOrDetached();
         if (isFullScrollPanel) {
@@ -1494,10 +1503,10 @@ public final class ColorOs17KeyboardRuntime {
     }
 
     /**
-     * Extends primary vertical scrollable panels (Emoji, Stickers, GIFs, Emoticons, Clipboard)
-     * upward behind the floating header row and downward behind the floating bottom dismiss/nav
-     * bar so no solid black bars cut off scrolling content. Header/footer icons, pills, and labels
-     * are lifted above the list while initial/final scroll padding preserves resting item placement.
+     * Keeps expression/clipboard panels (Emoji, Emoji Kitchen, Stickers, GIFs, Clipboard) at a
+     * uniform height matching the main keyboard, extends docked panels cleanly behind the bottom
+     * dismiss/nav bar without a separate strip seam, and lets clean single-header lists scroll
+     * beneath the floating top header row with progressive Gaussian blur.
      */
     private static boolean applyFloatingScrollPanelBleed(
             View root,
@@ -1528,23 +1537,30 @@ public final class ColorOs17KeyboardRuntime {
 
         boolean changed = false;
         int maxRootExtend = Math.round(96f * density);
-        int maxTopOverlap = Math.round(112f * density);
+        int maxTopHeaderH = Math.round(74f * density);
         int maxBotOverlap = Math.round(140f * density);
         int maxFloatH = Math.round(120f * density);
         float floatZ = 12f * density;
         float bandPadPx = 16f * density;
 
-        // 1. Expand docked expression/clipboard keyboardRoot downward behind the nav/dismiss bar.
+        // 1. Measure true nav bar gap only while root is unextended (prevents doubling/oscillation).
         int prevRootExtend = (state.extendedRootRef != null && state.extendedRootRef.get() == root)
                 ? state.extendedRootBottomPx : 0;
-        int rawRootBotGap = (decorBot - currentRootBot) + prevRootExtend;
+        if (prevRootExtend == 0) {
+            int measuredGap = decorBot - currentRootBot;
+            state.savedNavGapPx = (measuredGap > 0 && measuredGap <= maxRootExtend) ? measuredGap : 0;
+        }
+        int navGapPx = state.savedNavGapPx;
+        int baseHeight = state.qwertyRootHeight > Math.round(180f * density)
+                ? state.qwertyRootHeight
+                : (state.origRootHeight > 0 ? state.origRootHeight : Math.max(0, rootH - prevRootExtend));
+        int desiredRootHeight = baseHeight + navGapPx;
+
         boolean rootJustChanged = false;
-        if (rawRootBotGap > 0 && rawRootBotGap <= maxRootExtend) {
-            if (prevRootExtend != rawRootBotGap) {
-                rootJustChanged = applyRootBottomExtension(root, state, rawRootBotGap);
-                changed |= rootJustChanged;
-            }
-        } else if (prevRootExtend > 0) {
+        if (navGapPx > 0 || (state.qwertyRootHeight > 0 && Math.abs(rootH - desiredRootHeight) > 2)) {
+            rootJustChanged = applyRootBottomExtension(root, decor, state, navGapPx, desiredRootHeight);
+            changed |= rootJustChanged;
+        } else if (prevRootExtend > 0 && navGapPx <= 0) {
             rootJustChanged = restoreRootBottomExtension(state);
             changed |= rootJustChanged;
         }
@@ -1552,22 +1568,24 @@ public final class ColorOs17KeyboardRuntime {
         // Unclip ancestors between root and decor so extended bottom content renders cleanly.
         if (state.extendedRootBottomPx > 0) {
             android.view.ViewParent p = root.getParent();
-            for (int depth = 0; depth < 8 && p instanceof ViewGroup vg && p != decor; depth++) {
+            for (int depth = 0; depth < 12 && p instanceof ViewGroup vg && p != decor; depth++) {
                 unclipViewGroup(vg, state);
                 p = vg.getParent();
             }
         }
 
-        // Wait one layout pass after expanding/restoring root so child bounds settle accurately.
+        // Wait one layout pass after resizing/extending root so child bounds settle accurately.
         if (rootJustChanged) {
             return true;
         }
 
-        int safeNavBot = decorBot - state.extendedRootBottomPx;
+        int safeNavBot = decorBot - navGapPx;
+        View headerArea = state.mainHeaderArea != null ? state.mainHeaderArea.get() : null;
+        boolean hasEmojiKitchen = hasVisibleEmojiKitchenStrip(root);
 
-        // 2. Extend each primary full-height scrollable panel behind floating header & bottom rows.
+        // 2. Style & extend each primary full-height scrollable panel cleanly.
         int minPrimaryW = Math.round(rootW * 0.65f);
-        int minPrimaryH = Math.round(rootH * 0.35f);
+        int minPrimaryH = Math.round(rootH * 0.30f);
         Map<ViewGroup, Boolean> activePanels = new IdentityHashMap<>();
         int[] svLoc = new int[2];
         int[] sibLoc = new int[2];
@@ -1581,8 +1599,8 @@ public final class ColorOs17KeyboardRuntime {
             int prevTop = saved != null ? saved.appliedTop : 0;
             int prevBot = saved != null ? saved.appliedBottom : 0;
             int unbledH = sv.getHeight() - prevTop - prevBot;
-            boolean isPrimary = sv.getWidth() >= minPrimaryW && unbledH >= minPrimaryH
-                    && sv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams;
+            boolean hasMarginLp = sv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams;
+            boolean isPrimary = sv.getWidth() >= minPrimaryW && unbledH >= minPrimaryH && hasMarginLp;
             if (!isPrimary) {
                 state.scrollEdgeBlur.attachOrUpdate(sv, panelFillArgb, enableScrollBlur, density, 0f, 0f);
                 continue;
@@ -1592,41 +1610,57 @@ public final class ColorOs17KeyboardRuntime {
             int unbledTop = svLoc[1] + prevTop;
             int unbledBot = svLoc[1] + sv.getHeight() - prevBot;
 
-            int topOverlap = clampInt(unbledTop - rootTop, 0, maxTopOverlap);
+            ViewGroup.MarginLayoutParams curMlp = (ViewGroup.MarginLayoutParams) sv.getLayoutParams();
+            int origLpHeight = saved != null ? saved.origHeight : curMlp.height;
+            boolean isWrapContent = origLpHeight == ViewGroup.LayoutParams.WRAP_CONTENT;
+            boolean isEmojiBody = sv.getClass().getName().endsWith(".EmojiPickerBodyRecyclerView");
+            int rawTopOverlap = Math.max(0, unbledTop - rootTop);
+
+            // Only pull the scrollable list up behind a single clean top header row.
+            // Skip negative topMargin for Emoji Kitchen (avoids colliding with kitchen strip / Recent emojis),
+            // WRAP_CONTENT lists (like Clipboard, which would shorten/shift), and multi-row top headers.
+            boolean allowTopBleed = !isWrapContent
+                    && rawTopOverlap > 0
+                    && rawTopOverlap <= maxTopHeaderH
+                    && !(isEmojiBody && hasEmojiKitchen);
+            int topOverlap = allowTopBleed ? rawTopOverlap : 0;
+
             int targetBot = (state.extendedRootBottomPx <= 0 && decorBot - (rootTop + rootH) > maxRootExtend)
                     ? (rootTop + rootH)
                     : decorBot;
-            int botMarginOverlap = clampInt(targetBot - unbledBot, 0, maxBotOverlap);
+            int botMarginOverlap = isWrapContent
+                    ? 0
+                    : clampInt(targetBot - unbledBot, 0, maxBotOverlap);
             int safeContentBot = Math.min(unbledBot, safeNavBot);
             int effectiveBot = Math.min(targetBot, unbledBot + botMarginOverlap);
-            int botPadOverlap = clampInt(effectiveBot - safeContentBot, 0, maxBotOverlap);
+            int botPadOverlap = clampInt(
+                    Math.max(effectiveBot - safeContentBot, navGapPx > 0 ? Math.max(0, unbledBot - safeNavBot) : 0),
+                    0, maxBotOverlap);
 
             activePanels.put(sv, Boolean.TRUE);
             if (saved == null) {
-                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) sv.getLayoutParams();
                 saved = new ScrollBleedSaved(
-                        mlp.topMargin, mlp.bottomMargin, mlp.height,
+                        curMlp.topMargin, curMlp.bottomMargin, curMlp.height,
                         sv.getPaddingLeft(), sv.getPaddingTop(), sv.getPaddingRight(), sv.getPaddingBottom(),
                         sv.getClipToPadding(), sv.getClipChildren());
                 state.scrollBleedStates.put(sv, saved);
             }
 
             boolean needMarginUpdate = (topOverlap != saved.appliedTop || botMarginOverlap != saved.appliedBottom);
-            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) sv.getLayoutParams();
             int desiredTopMargin = saved.origTopMargin - topOverlap;
             int desiredBotMargin = saved.origBottomMargin - botMarginOverlap;
             int desiredHeight = saved.origHeight > 0
                     ? saved.origHeight + topOverlap + botMarginOverlap
                     : saved.origHeight;
-            if (mlp.topMargin != desiredTopMargin
-                    || mlp.bottomMargin != desiredBotMargin
-                    || (saved.origHeight > 0 && mlp.height != desiredHeight)) {
-                mlp.topMargin = desiredTopMargin;
-                mlp.bottomMargin = desiredBotMargin;
+            if (curMlp.topMargin != desiredTopMargin
+                    || curMlp.bottomMargin != desiredBotMargin
+                    || (saved.origHeight > 0 && curMlp.height != desiredHeight)) {
+                curMlp.topMargin = desiredTopMargin;
+                curMlp.bottomMargin = desiredBotMargin;
                 if (saved.origHeight > 0) {
-                    mlp.height = desiredHeight;
+                    curMlp.height = desiredHeight;
                 }
-                sv.setLayoutParams(mlp);
+                sv.setLayoutParams(curMlp);
                 needMarginUpdate = true;
             }
 
@@ -1650,30 +1684,33 @@ public final class ColorOs17KeyboardRuntime {
             // Ensure the scrolling container itself has no opaque black backing over blurred glass.
             clearNonGlassBackground(sv, state);
 
-            // Unclip ancestors up to root and float any header/footer sibling rows above the blur.
+            // Unclip ancestors all the way up to root (handles deep CategoryViewPager Sticker trees)
+            // and float header/footer rows cleanly above the blurred edge.
             View cur = sv;
-            for (int depth = 0; depth < 12 && cur != null && cur != root; depth++) {
+            for (int depth = 0; depth < 18 && cur != null && cur != root; depth++) {
                 android.view.ViewParent parentObj = cur.getParent();
                 if (!(parentObj instanceof ViewGroup parent)) break;
                 unclipViewGroup(parent, state);
                 if (parent != root) {
                     clearNonGlassContainerBackground(parent, state);
                 }
-                for (int j = 0, c = parent.getChildCount(); j < c; j++) {
-                    View sib = parent.getChildAt(j);
-                    if (sib == cur || sib.getVisibility() != View.VISIBLE
-                            || sib.getWidth() <= 0 || sib.getHeight() <= 0
-                            || sib.getHeight() > maxFloatH) {
-                        continue;
-                    }
-                    sib.getLocationInWindow(sibLoc);
-                    int sibTop = sibLoc[1];
-                    int sibBot = sibTop + sib.getHeight();
-                    boolean inHeaderZone = topOverlap > 0 && sibBot <= unbledTop + 4;
-                    boolean inFooterZone = botPadOverlap > 0 && sibTop >= safeContentBot - 4;
-                    if (inHeaderZone || inFooterZone) {
-                        liftFloatingView(sib, floatZ, state);
-                        clearNonGlassContainerBackground(sib, state);
+                if (topOverlap > 0 || botPadOverlap > 0) {
+                    for (int j = 0, c = parent.getChildCount(); j < c; j++) {
+                        View sib = parent.getChildAt(j);
+                        if (sib == cur || sib.getVisibility() != View.VISIBLE
+                                || sib.getWidth() <= 0 || sib.getHeight() <= 0
+                                || sib.getHeight() > maxFloatH) {
+                            continue;
+                        }
+                        sib.getLocationInWindow(sibLoc);
+                        int sibTop = sibLoc[1];
+                        int sibBot = sibTop + sib.getHeight();
+                        boolean inHeaderZone = topOverlap > 0 && sibBot <= unbledTop + 4;
+                        boolean inFooterZone = botPadOverlap > 0 && sibTop >= safeContentBot - 4;
+                        if (inHeaderZone || inFooterZone) {
+                            liftFloatingView(sib, floatZ, state);
+                            clearNonGlassContainerBackground(sib, state);
+                        }
                     }
                 }
                 cur = parent;
@@ -1685,11 +1722,17 @@ public final class ColorOs17KeyboardRuntime {
                     sv, panelFillArgb, enableScrollBlur, density, topBand, botBand);
         }
 
-        // Also float any tagged header/footer views inside root that might not be direct ancestor siblings.
-        View header = state.mainHeaderArea != null ? state.mainHeaderArea.get() : null;
-        if (header != null && header.isAttachedToWindow() && header.getVisibility() == View.VISIBLE) {
-            liftFloatingView(header, floatZ, state);
-            clearNonGlassContainerBackground(header, state);
+        // Keep top header transparent (and elevated when a list bleeds behind it).
+        if (headerArea != null && headerArea.isAttachedToWindow() && headerArea.getVisibility() == View.VISIBLE) {
+            clearNonGlassContainerBackground(headerArea, state);
+            if (!state.scrollBleedStates.isEmpty()) {
+                for (ScrollBleedSaved s : state.scrollBleedStates.values()) {
+                    if (s.appliedTop > 0) {
+                        liftFloatingView(headerArea, floatZ, state);
+                        break;
+                    }
+                }
+            }
         }
 
         // Restore any previously bled panels that are no longer active/visible in this pass.
@@ -1707,7 +1750,34 @@ public final class ColorOs17KeyboardRuntime {
         return changed;
     }
 
-    private static boolean applyRootBottomExtension(View root, SessionState state, int extendPx) {
+    private static boolean hasVisibleEmojiKitchenStrip(View view) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return false;
+        String cls = view.getClass().getName();
+        if (view.getHeight() > 0) {
+            if (cls.endsWith(".EmojiFabView") || cls.endsWith("ViewSwitcher")) {
+                return true;
+            }
+            if (cls.endsWith(".BindingRecyclerView")
+                    && view.getWidth() > view.getHeight() * 2) {
+                return true;
+            }
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                if (hasVisibleEmojiKitchenStrip(vg.getChildAt(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean applyRootBottomExtension(
+            View root,
+            View decor,
+            SessionState state,
+            int navGapPx,
+            int desiredRootHeight) {
         if (state.extendedRootRef != null && state.extendedRootRef.get() != root) {
             restoreRootBottomExtension(state);
         }
@@ -1722,49 +1792,39 @@ public final class ColorOs17KeyboardRuntime {
                 state.origRootBottomMargin = 0;
                 state.origRootHeight = rawLp != null ? rawLp.height : ViewGroup.LayoutParams.WRAP_CONTENT;
             }
-            if (root.getParent() instanceof ViewGroup parent) {
-                state.extendedRootParentRef = new WeakReference<>(parent);
-                state.origRootParentPadBottom = parent.getPaddingBottom();
-            } else {
-                state.extendedRootParentRef = null;
-                state.origRootParentPadBottom = 0;
-            }
-            state.rootParentPadCleared = false;
         }
 
-        int remainingExtend = extendPx;
-        ViewGroup parent = state.extendedRootParentRef != null ? state.extendedRootParentRef.get() : null;
-        if (parent != null && state.origRootParentPadBottom > 0) {
-            int padClear = Math.min(state.origRootParentPadBottom, remainingExtend);
-            int targetPadBot = state.origRootParentPadBottom - padClear;
-            if (parent.getPaddingBottom() != targetPadBot) {
-                parent.setPadding(
-                        parent.getPaddingLeft(), parent.getPaddingTop(),
-                        parent.getPaddingRight(), targetPadBot);
-                changed = true;
-            }
-            state.rootParentPadCleared = padClear > 0;
-            remainingExtend -= padClear;
-        }
-
-        ViewGroup.LayoutParams rawLp = root.getLayoutParams();
-        if (rawLp instanceof ViewGroup.MarginLayoutParams mlp) {
-            int targetBotMargin = state.origRootBottomMargin - remainingExtend;
-            int targetHeight = state.origRootHeight > 0
-                    ? state.origRootHeight + extendPx
-                    : state.origRootHeight;
-            if (mlp.bottomMargin != targetBotMargin
-                    || (state.origRootHeight > 0 && mlp.height != targetHeight)) {
-                mlp.bottomMargin = targetBotMargin;
-                if (state.origRootHeight > 0) {
-                    mlp.height = targetHeight;
+        // Clear bottom padding on all ancestors between root and decor holding the nav inset.
+        int remainingPad = Math.max(0, navGapPx);
+        android.view.ViewParent p = root.getParent();
+        for (int depth = 0; depth < 12 && p instanceof ViewGroup vg && p != decor && remainingPad > 0; depth++) {
+            int curPadBot = vg.getPaddingBottom();
+            if (curPadBot > 0) {
+                if (!state.clearedAncestorPadBottoms.containsKey(vg)) {
+                    state.clearedAncestorPadBottoms.put(vg, curPadBot);
                 }
-                root.setLayoutParams(mlp);
-                changed = true;
+                int origPad = state.clearedAncestorPadBottoms.get(vg);
+                int padClear = Math.min(origPad, remainingPad);
+                int targetPadBot = origPad - padClear;
+                if (vg.getPaddingBottom() != targetPadBot) {
+                    vg.setPadding(vg.getPaddingLeft(), vg.getPaddingTop(), vg.getPaddingRight(), targetPadBot);
+                    changed = true;
+                }
+                remainingPad -= padClear;
             }
+            p = vg.getParent();
         }
-        if (state.extendedRootBottomPx != extendPx) {
-            state.extendedRootBottomPx = extendPx;
+
+        // Pin explicit uniform root height (= baseHeight + navGapPx) so Emoji, Emoji Kitchen,
+        // Stickers, GIFs, and Clipboard all match the exact keyboard height and cover the bottom bar.
+        ViewGroup.LayoutParams rawLp = root.getLayoutParams();
+        if (rawLp != null && desiredRootHeight > 0 && rawLp.height != desiredRootHeight) {
+            rawLp.height = desiredRootHeight;
+            root.setLayoutParams(rawLp);
+            changed = true;
+        }
+        if (state.extendedRootBottomPx != navGapPx) {
+            state.extendedRootBottomPx = navGapPx;
             changed = true;
         }
         return changed;
@@ -1772,30 +1832,37 @@ public final class ColorOs17KeyboardRuntime {
 
     private static boolean restoreRootBottomExtension(SessionState state) {
         boolean changed = false;
-        ViewGroup parent = state.extendedRootParentRef != null ? state.extendedRootParentRef.get() : null;
-        if (parent != null && state.rootParentPadCleared) {
-            try {
-                if (parent.getPaddingBottom() != state.origRootParentPadBottom) {
-                    parent.setPadding(
-                            parent.getPaddingLeft(), parent.getPaddingTop(),
-                            parent.getPaddingRight(), state.origRootParentPadBottom);
-                    changed = true;
+        if (!state.clearedAncestorPadBottoms.isEmpty()) {
+            for (Map.Entry<ViewGroup, Integer> e : state.clearedAncestorPadBottoms.entrySet()) {
+                try {
+                    ViewGroup vg = e.getKey();
+                    int origPad = e.getValue();
+                    if (vg.getPaddingBottom() != origPad) {
+                        vg.setPadding(vg.getPaddingLeft(), vg.getPaddingTop(), vg.getPaddingRight(), origPad);
+                        changed = true;
+                    }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
+            state.clearedAncestorPadBottoms.clear();
         }
         View root = state.extendedRootRef != null ? state.extendedRootRef.get() : null;
-        if (root != null && state.extendedRootBottomPx > 0) {
+        if (root != null) {
             try {
                 ViewGroup.LayoutParams rawLp = root.getLayoutParams();
-                if (rawLp instanceof ViewGroup.MarginLayoutParams mlp) {
-                    if (mlp.bottomMargin != state.origRootBottomMargin
-                            || (state.origRootHeight > 0 && mlp.height != state.origRootHeight)) {
+                if (rawLp != null) {
+                    boolean lpChanged = false;
+                    if (rawLp.height != state.origRootHeight) {
+                        rawLp.height = state.origRootHeight;
+                        lpChanged = true;
+                    }
+                    if (rawLp instanceof ViewGroup.MarginLayoutParams mlp
+                            && mlp.bottomMargin != state.origRootBottomMargin) {
                         mlp.bottomMargin = state.origRootBottomMargin;
-                        if (state.origRootHeight > 0) {
-                            mlp.height = state.origRootHeight;
-                        }
-                        root.setLayoutParams(mlp);
+                        lpChanged = true;
+                    }
+                    if (lpChanged) {
+                        root.setLayoutParams(rawLp);
                         changed = true;
                     }
                 }
@@ -1803,12 +1870,9 @@ public final class ColorOs17KeyboardRuntime {
             }
         }
         state.extendedRootRef = null;
-        state.extendedRootParentRef = null;
         state.origRootBottomMargin = 0;
         state.origRootHeight = 0;
-        state.origRootParentPadBottom = 0;
         state.extendedRootBottomPx = 0;
-        state.rootParentPadCleared = false;
         return changed;
     }
 
@@ -2723,6 +2787,12 @@ public final class ColorOs17KeyboardRuntime {
 
     private static void applySelectableTintRecursive(View v, ColorStateList csl, SessionState state) {
         if (v instanceof ImageView iv) {
+            Object rawTag = iv.getTag();
+            String tag = rawTag instanceof String s ? s : "";
+            if (isPhotoContent(iv, tag, null)) {
+                clearIconTint(iv, state);
+                return;
+            }
             if (!state.originalImageTints.containsKey(iv)) {
                 state.originalImageTints.put(iv, iv.getImageTintList());
             }
@@ -2854,8 +2924,8 @@ public final class ColorOs17KeyboardRuntime {
     }
 
     /**
-     * True when the view shows a picture (e.g. a copied photo) rather than an icon. Tinting replaces
-     * every opaque pixel with one color, so a tinted picture becomes a blank tile.
+     * True when the view shows a picture or multi-color sticker thumbnail rather than a monochrome
+     * icon. Tinting replaces every opaque pixel with one color, turning photos/stickers white.
      */
     private static boolean isPhotoContent(ImageView img, String tag, View card) {
         // Gboard tags every icon in a clipboard card; only the copied picture or GIF has no tag.
@@ -2863,9 +2933,82 @@ public final class ColorOs17KeyboardRuntime {
                 && hasToken(cardTag, ".keyboard-clipboard-item")) {
             return true;
         }
-        // Elsewhere (e.g. picture suggestion chips): icons always have transparent pixels.
-        return img.getDrawable() instanceof BitmapDrawable bd
-                && bd.getBitmap() != null && !bd.getBitmap().hasAlpha();
+        Drawable d = img.getDrawable();
+        for (int depth = 0; depth < 4 && d != null; depth++) {
+            if (d instanceof CouiVectorIcons.CouiIconDrawable) {
+                return false;
+            }
+            if (d instanceof StateListDrawable sld) {
+                Drawable cur = sld.getCurrent();
+                if (cur == d) break;
+                d = cur;
+            } else if (d instanceof DrawableWrapper wrapper) {
+                Drawable inner = wrapper.getDrawable();
+                if (inner == d) break;
+                d = inner;
+            } else {
+                break;
+            }
+        }
+        if (d == null) return false;
+        if (d instanceof BitmapDrawable bd) {
+            return isMultiColorBitmap(bd.getBitmap());
+        }
+        String cls = d.getClass().getName();
+        if (cls.contains("Gif") || cls.contains("Webp") || cls.contains("AnimatedImage")
+                || cls.contains("RoundedBitmap") || cls.contains("Sticker")) {
+            return true;
+        }
+        return d instanceof android.graphics.drawable.Animatable
+                && !cls.contains("AnimatedVector")
+                && !cls.contains("Ripple")
+                && !cls.contains("StateList");
+    }
+
+    private static boolean isMultiColorBitmap(android.graphics.Bitmap bmp) {
+        if (bmp == null || bmp.isRecycled()) return false;
+        if (!bmp.hasAlpha()) return true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && bmp.getConfig() == android.graphics.Bitmap.Config.HARDWARE) {
+            return true;
+        }
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        if (w <= 0 || h <= 0) return false;
+        int stepX = Math.max(1, w / 8);
+        int stepY = Math.max(1, h / 8);
+        boolean hasRef = false;
+        int r0 = 0;
+        int g0 = 0;
+        int b0 = 0;
+        try {
+            for (int y = stepY / 2; y < h; y += stepY) {
+                for (int x = stepX / 2; x < w; x += stepX) {
+                    int px = bmp.getPixel(x, y);
+                    int a = Color.alpha(px);
+                    if (a < 48) continue;
+                    int r = Color.red(px);
+                    int g = Color.green(px);
+                    int b = Color.blue(px);
+                    int maxC = Math.max(r, Math.max(g, b));
+                    int minC = Math.min(r, Math.min(g, b));
+                    if (maxC - minC > 36) {
+                        return true;
+                    }
+                    if (!hasRef) {
+                        r0 = r;
+                        g0 = g;
+                        b0 = b;
+                        hasRef = true;
+                    } else if (Math.abs(r - r0) + Math.abs(g - g0) + Math.abs(b - b0) > 80) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            return true;
+        }
+        return false;
     }
 
     /** Undoes an icon tint left on a reused view that now shows a picture. */
@@ -3640,6 +3783,7 @@ public final class ColorOs17KeyboardRuntime {
         final List<WeakReference<ViewGroup>> scrollablePanels = new ArrayList<>(4);
         final Map<ViewGroup, ScrollBleedSaved> scrollBleedStates = new IdentityHashMap<>();
         final Map<ViewGroup, ClipSaved> unclippedAncestors = new IdentityHashMap<>();
+        final Map<ViewGroup, Integer> clearedAncestorPadBottoms = new IdentityHashMap<>();
         final Map<View, Float> liftedFloatingViews = new IdentityHashMap<>();
         final Map<View, Rect> originalPaddings = new IdentityHashMap<>();
         final Map<View, Float> originalAlphas = new IdentityHashMap<>();
@@ -3664,12 +3808,12 @@ public final class ColorOs17KeyboardRuntime {
         WeakReference<ViewGroup> accessPointsBar;
         WeakReference<View> mainHeaderArea;
         WeakReference<View> extendedRootRef;
-        WeakReference<ViewGroup> extendedRootParentRef;
         int origRootBottomMargin;
         int origRootHeight;
-        int origRootParentPadBottom;
         int extendedRootBottomPx;
-        boolean rootParentPadCleared;
+        int qwertyRootHeight;
+        int savedNavGapPx;
+        int lastTrackedInputW;
 
         ViewTreeObserver vto;
         ViewTreeObserver.OnPreDrawListener preDrawListener;

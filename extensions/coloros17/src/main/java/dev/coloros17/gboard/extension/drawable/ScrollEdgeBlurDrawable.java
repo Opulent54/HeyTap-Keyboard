@@ -30,10 +30,10 @@ import java.lang.ref.WeakReference;
  * Falls back gracefully to a smooth feathered glass-tint scrim on older APIs or software canvases.
  */
 public final class ScrollEdgeBlurDrawable extends Drawable {
-    private static final float BAND_SOFT_DP = 38f;
-    private static final float BAND_STRONG_DP = 22f;
-    private static final float BLUR_SOFT_DP = 5.5f;
-    private static final float BLUR_STRONG_DP = 14f;
+    private static final float BAND_SOFT_DP = 40f;
+    private static final float BAND_STRONG_DP = 24f;
+    private static final float BLUR_SOFT_DP = 7.5f;
+    private static final float BLUR_STRONG_DP = 20f;
     private static final float MAX_BAND_HEIGHT_FRACTION = 0.36f;
 
     private final WeakReference<ViewGroup> hostRef;
@@ -153,7 +153,6 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
     @Override
     public void draw(Canvas canvas) {
         if (capturing) return;
-        if (topStrength <= 0.002f && bottomStrength <= 0.002f) return;
 
         ViewGroup host = hostRef.get();
         if (host == null || !host.isAttachedToWindow()) return;
@@ -162,15 +161,22 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         int h = host.getHeight();
         if (w <= 0 || h <= 0) return;
 
+        float effTopStrength = topStrength;
+        if (effTopStrength <= 0.002f && customTopBandPx > 0f && hasChildInTopBand(host, customTopBandPx)) {
+            effTopStrength = 1f;
+        }
+        float effBottomStrength = bottomStrength;
+        if (effTopStrength <= 0.002f && effBottomStrength <= 0.002f) return;
+
         int maxBand = Math.max(Math.round(16f * density), Math.round(h * MAX_BAND_HEIGHT_FRACTION));
         int defaultSoft = Math.round(BAND_SOFT_DP * density);
         int defaultStrong = Math.round(BAND_STRONG_DP * density);
         int topSoftBand = Math.min(maxBand, customTopBandPx > 0f ? Math.round(customTopBandPx) : defaultSoft);
         int topStrongBand = Math.min(topSoftBand,
-                customTopBandPx > 0f ? Math.round(topSoftBand * 0.68f) : defaultStrong);
+                customTopBandPx > 0f ? Math.round(topSoftBand * 0.72f) : defaultStrong);
         int botSoftBand = Math.min(maxBand, customBottomBandPx > 0f ? Math.round(customBottomBandPx) : defaultSoft);
         int botStrongBand = Math.min(botSoftBand,
-                customBottomBandPx > 0f ? Math.round(botSoftBand * 0.68f) : defaultStrong);
+                customBottomBandPx > 0f ? Math.round(botSoftBand * 0.72f) : defaultStrong);
         if (topSoftBand <= 1 && botSoftBand <= 1) return;
 
         boolean useRenderNode = blurEnabled
@@ -187,25 +193,25 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         try {
             canvas.translate(scrollX, scrollY);
 
-            if (topStrength > 0.002f && topSoftBand > 1) {
+            if (effTopStrength > 0.002f && topSoftBand > 1) {
                 if (useRenderNode) {
                     drawProgressiveBlurEdge(canvas, host, w, 0, topSoftBand, topStrongBand,
-                            topStrength, true, scrollX, scrollY);
+                            effTopStrength, true, scrollX, scrollY);
                 }
                 if (tintPaintTop.getShader() != null) {
-                    tintPaintTop.setAlpha(Math.round(255f * topStrength));
+                    tintPaintTop.setAlpha(Math.round(255f * effTopStrength));
                     canvas.drawRect(0f, 0f, w, topSoftBand, tintPaintTop);
                 }
             }
 
-            if (bottomStrength > 0.002f && botSoftBand > 1) {
+            if (effBottomStrength > 0.002f && botSoftBand > 1) {
                 int botSoftTop = h - botSoftBand;
                 if (useRenderNode) {
                     drawProgressiveBlurEdge(canvas, host, w, botSoftTop, botSoftBand, botStrongBand,
-                            bottomStrength, false, scrollX, scrollY);
+                            effBottomStrength, false, scrollX, scrollY);
                 }
                 if (tintPaintBot.getShader() != null) {
-                    tintPaintBot.setAlpha(Math.round(255f * bottomStrength));
+                    tintPaintBot.setAlpha(Math.round(255f * effBottomStrength));
                     canvas.drawRect(0f, botSoftTop, w, h, tintPaintBot);
                 }
             }
@@ -214,6 +220,22 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         } finally {
             canvas.restoreToCount(savedScroll);
         }
+    }
+
+    private static boolean hasChildInTopBand(ViewGroup host, float bandPx) {
+        int scrollY = host.getScrollY();
+        float limit = scrollY + Math.max(0f, bandPx - 4f);
+        for (int i = 0, c = host.getChildCount(); i < c; i++) {
+            View child = host.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0.01f) {
+                continue;
+            }
+            float ct = child.getTop() + child.getTranslationY();
+            if (ct < limit) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void drawProgressiveBlurEdge(
@@ -382,7 +404,7 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         int g = Color.green(tintColor);
         int b = Color.blue(tintColor);
         int peakA = useRenderNode
-                ? Math.min(20, Math.round(Color.alpha(tintColor) * 0.12f))
+                ? Math.min(30, Math.round(Color.alpha(tintColor) * 0.18f))
                 : Math.min(72, Math.round(Color.alpha(tintColor) * 0.36f));
         int midA = Math.round(peakA * 0.42f);
         int softA = Math.round(peakA * 0.10f);
