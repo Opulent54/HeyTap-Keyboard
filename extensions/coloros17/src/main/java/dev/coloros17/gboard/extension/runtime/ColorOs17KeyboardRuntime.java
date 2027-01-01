@@ -703,6 +703,7 @@ public final class ColorOs17KeyboardRuntime {
                 try {
                     if (!state.hiding) {
                         boolean needsRelayout = applyIfReady(inputView, state);
+                        updateKitchenClipBounds(state);
                         if (needsRelayout && state.preDrawSkipCount < 2) {
                             state.preDrawSkipCount++;
                             return false;
@@ -1584,11 +1585,19 @@ public final class ColorOs17KeyboardRuntime {
         }
 
         // Always keep top header transparent and elevated strictly above all scrolling content.
+        int headerBot = rootTop;
         if (headerArea != null && headerArea.isAttachedToWindow() && headerArea.getVisibility() == View.VISIBLE) {
             clearNonGlassContainerTree(headerArea, state, 4);
             clearHeaderScrimViews(headerArea, state);
             liftFloatingView(headerArea, floatZ, state);
+            int[] hdrLoc = new int[2];
+            headerArea.getLocationInWindow(hdrLoc);
+            if (headerArea.getHeight() > 0) {
+                headerBot = Math.max(rootTop, hdrLoc[1] + headerArea.getHeight());
+            }
         }
+        int headerOnlyOverlap = clampInt(headerBot - rootTop, 0, maxTopHeaderH);
+        View foundKitchenBar = null;
 
         int safeNavBot = decorBot - navGapPx;
         boolean hasFooterTabs = hasVisibleKind(state, KIND_EXPRESSION_TAB)
@@ -1638,6 +1647,21 @@ public final class ColorOs17KeyboardRuntime {
                 liftBranchAbove(headerArea, marginTarget, root, floatZ, state);
             }
 
+            // Detect Emoji Kitchen bar: collapsible AppBarLayout (res/zNi.xml) or static sibling
+            // above EmojiPickerBodyRecyclerView (res/IH_.xml). Keep it strictly between sv (0dp)
+            // and headerArea (24dp), and clip it cleanly at headerBot so it never overlaps header.
+            KitchenBarInfo kitchen = findEmojiKitchenBar(sv, root, maxTopHeaderH);
+            if (kitchen != null && kitchen.view != null) {
+                foundKitchenBar = kitchen.view;
+                float kitchenZ = floatZ * 0.5f;
+                clearNonGlassContainerTree(kitchen.view, state, 2);
+                liftFloatingView(kitchen.view, kitchenZ, state);
+                state.activeKitchenBarRef = new WeakReference<>(kitchen.view);
+                state.activeKitchenHeaderRef = headerArea != null ? new WeakReference<>(headerArea) : null;
+                state.activeKitchenFallbackTop = headerBot;
+                updateKitchenClipBounds(state);
+            }
+
             sv.getLocationInWindow(svLoc);
             marginTarget.getLocationInWindow(mtLoc);
             int unbledTop = (marginTarget == sv ? svLoc[1] : mtLoc[1]) + prevTop;
@@ -1650,6 +1674,7 @@ public final class ColorOs17KeyboardRuntime {
                     ? marginOwner.origHeight
                     : (saved != null ? saved.origHeight : curMlp.height);
             boolean isWrapContent = origLpHeight == ViewGroup.LayoutParams.WRAP_CONTENT;
+            boolean manageHeight = !isManagedByEmojiScrollingBehavior(marginTarget);
             boolean canScroll = false;
             try {
                 canScroll = sv.canScrollVertically(1) || sv.canScrollVertically(-1);
@@ -1657,17 +1682,38 @@ public final class ColorOs17KeyboardRuntime {
             }
 
             int rawTopOverlap = Math.max(0, unbledTop - rootTop);
-            boolean allowTopBleed = (!isWrapContent || canScroll)
-                    && rawTopOverlap > 0
-                    && rawTopOverlap <= maxTopHeaderH;
-            int topOverlap = allowTopBleed ? rawTopOverlap : 0;
+            int topOverlap;
+            if (kitchen != null && kitchen.view != null) {
+                // AppBarLayout (res/zNi.xml): constant header-only overlap eliminates scroll thrash
+                // while allowing emojis to bleed behind headerArea once Kitchen collapses.
+                // Static sibling (res/IH_.xml): bleed behind Kitchen bar height (clipped at headerBot).
+                if (kitchen.isAppBarLayout) {
+                    topOverlap = headerOnlyOverlap;
+                } else {
+                    topOverlap = clampInt(kitchen.view.getHeight(), 0, maxTopHeaderH);
+                }
+            } else {
+                boolean allowTopBleed = (!isWrapContent || canScroll)
+                        && rawTopOverlap > 0
+                        && rawTopOverlap <= maxTopHeaderH;
+                topOverlap = allowTopBleed ? rawTopOverlap : 0;
+            }
 
             View footerBar = findFooterBarNearBottom(marginTarget, root, unbledBot, density);
             boolean hasFooter = hasFooterTabs || footerBar != null;
+            int footerOverlapPx = 0;
             if (footerBar != null) {
                 clearNonGlassContainerTree(footerBar, state, 3);
                 liftFloatingView(footerBar, floatZ, state);
                 liftBranchAbove(footerBar, marginTarget, root, floatZ, state);
+                if (footerBar.getHeight() > 0
+                        && footerBar.getTranslationY() < footerBar.getHeight() * 0.5f) {
+                    footerBar.getLocationInWindow(sibLoc);
+                    int footerTop = sibLoc[1];
+                    if (unbledBot > footerTop + 4) {
+                        footerOverlapPx = clampInt(unbledBot - footerTop, 0, maxBotOverlap);
+                    }
+                }
             }
 
             int targetBot = (state.extendedRootBottomPx <= 0 && decorBot - (rootTop + rootH) > maxRootExtend)
@@ -1679,7 +1725,7 @@ public final class ColorOs17KeyboardRuntime {
             int safeContentBot = Math.min(unbledBot, safeNavBot);
             int effectiveBot = Math.min(targetBot, unbledBot + botMarginOverlap);
             int botPadOverlap = hasFooter
-                    ? 0
+                    ? footerOverlapPx
                     : clampInt(
                             Math.max(effectiveBot - safeContentBot,
                                     navGapPx > 0 ? Math.max(0, unbledBot - safeNavBot) : 0),
@@ -1701,20 +1747,21 @@ public final class ColorOs17KeyboardRuntime {
                 marginSaved.put(marginTarget, saved);
             }
 
-            boolean needUpdate = (topOverlap != saved.appliedTop || botMarginOverlap != saved.appliedBottom);
+            int prevAppliedTop = saved.appliedTop;
+            boolean needUpdate = (topOverlap != prevAppliedTop || botMarginOverlap != saved.appliedBottom);
             if (!adjustedMargins.containsKey(marginTarget)) {
                 adjustedMargins.put(marginTarget, Boolean.TRUE);
                 int desiredTopMargin = saved.origTopMargin - topOverlap;
                 int desiredBotMargin = saved.origBottomMargin - botMarginOverlap;
-                int desiredHeight = saved.origHeight > 0
+                int desiredHeight = (manageHeight && saved.origHeight > 0)
                         ? saved.origHeight + topOverlap + botMarginOverlap
-                        : saved.origHeight;
+                        : curMlp.height;
                 if (curMlp.topMargin != desiredTopMargin
                         || curMlp.bottomMargin != desiredBotMargin
-                        || (saved.origHeight > 0 && curMlp.height != desiredHeight)) {
+                        || (manageHeight && saved.origHeight > 0 && curMlp.height != desiredHeight)) {
                     curMlp.topMargin = desiredTopMargin;
                     curMlp.bottomMargin = desiredBotMargin;
-                    if (saved.origHeight > 0) {
+                    if (manageHeight && saved.origHeight > 0) {
                         curMlp.height = desiredHeight;
                     }
                     marginTarget.setLayoutParams(curMlp);
@@ -1745,6 +1792,12 @@ public final class ColorOs17KeyboardRuntime {
                 changed = true;
             }
 
+            // Fix GIFs/Stickers/Emoji starting scrolled up beneath the floating header labels when
+            // paddingTop increases after RecyclerView already laid out item 0 at y = 0.
+            if (topOverlap > 0 && (!saved.initialTopSynced || topOverlap > prevAppliedTop + 4)) {
+                ensureScrollStartsBelowHeader(sv, desiredPadTop, saved);
+            }
+
             clearNonGlassBackground(sv, state);
 
             // Unclip ancestors from sv up to root (handles CategoryViewPager wrapping sv!)
@@ -1766,6 +1819,9 @@ public final class ColorOs17KeyboardRuntime {
                         if (sib == cur || sib.getVisibility() != View.VISIBLE
                                 || sib.getWidth() <= 0 || sib.getHeight() <= 0
                                 || sib.getHeight() > maxFloatH) {
+                            continue;
+                        }
+                        if (kitchen != null && sib == kitchen.view) {
                             continue;
                         }
                         sib.getLocationInWindow(sibLoc);
@@ -1795,6 +1851,10 @@ public final class ColorOs17KeyboardRuntime {
                     sv, panelFillArgb, enableScrollBlur, density, topBand, botBand);
         }
 
+        if (foundKitchenBar == null) {
+            restoreKitchenClipBounds(state);
+        }
+
         // Restore any previously modified list views that are no longer active/visible.
         java.util.Iterator<Map.Entry<ViewGroup, ScrollRowSaved>> it =
                 state.scrollRowStates.entrySet().iterator();
@@ -1811,6 +1871,198 @@ public final class ColorOs17KeyboardRuntime {
             }
         }
         return changed;
+    }
+
+    private static final class KitchenBarInfo {
+        final View view;
+        final boolean isAppBarLayout;
+
+        KitchenBarInfo(View view, boolean isAppBarLayout) {
+            this.view = view;
+            this.isAppBarLayout = isAppBarLayout;
+        }
+    }
+
+    /**
+     * Finds an active Emoji Kitchen bar above {@code sv}:
+     * - res/zNi.xml: visible AppBarLayout direct child of CoordinatorLayout.
+     * - res/IH_.xml: visible non-empty ViewGroup sibling immediately above sv in a vertical LinearLayout.
+     */
+    private static KitchenBarInfo findEmojiKitchenBar(ViewGroup sv, View root, int maxH) {
+        if (sv == null) return null;
+        // Case 1: collapsible AppBarLayout inside CoordinatorLayout (res/zNi.xml).
+        android.view.ViewParent p = sv.getParent();
+        for (int depth = 0; depth < 6 && p instanceof ViewGroup vg && p != root; depth++) {
+            if (vg.getClass().getName().endsWith(".CoordinatorLayout")) {
+                for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                    View ch = vg.getChildAt(i);
+                    if (ch != null && ch.getVisibility() == View.VISIBLE
+                            && ch.getHeight() > 0 && ch.getHeight() <= maxH
+                            && ch instanceof ViewGroup chVg && chVg.getChildCount() > 0
+                            && ch.getClass().getName().endsWith(".AppBarLayout")) {
+                        return new KitchenBarInfo(ch, true);
+                    }
+                }
+            }
+            p = vg.getParent();
+        }
+        // Case 2: static ViewGroup sibling directly above EmojiPickerBodyRecyclerView (res/IH_.xml).
+        if (sv.getParent() instanceof android.widget.LinearLayout ll
+                && ll.getOrientation() == android.widget.LinearLayout.VERTICAL) {
+            int svIdx = ll.indexOfChild(sv);
+            for (int i = svIdx - 1; i >= 0; i--) {
+                View sib = ll.getChildAt(i);
+                if (sib != null && sib.getVisibility() == View.VISIBLE
+                        && sib.getHeight() > 0 && sib.getHeight() <= maxH
+                        && sib instanceof ViewGroup sibVg && sibVg.getChildCount() > 0) {
+                    return new KitchenBarInfo(sib, false);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns true when {@code view} is laid out by Gboard's EmojiPickerViewScrollingBehavior,
+     * which overwrites {@code LayoutParams.height} every layout pass based on {@code getTop()}.
+     */
+    private static boolean isManagedByEmojiScrollingBehavior(View view) {
+        if (view == null) return false;
+        ViewGroup.LayoutParams lp = view.getLayoutParams();
+        if (lp == null) return false;
+        try {
+            java.lang.reflect.Method m = lp.getClass().getMethod("getBehavior");
+            Object behavior = m.invoke(lp);
+            return behavior != null
+                    && behavior.getClass().getName().endsWith(".EmojiPickerViewScrollingBehavior");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Clips the active Emoji Kitchen bar strictly below headerArea on every pre-draw frame so a
+     * collapsing AppBarLayout can never paint over the floating top header icons during scroll.
+     */
+    private static void updateKitchenClipBounds(SessionState state) {
+        View kitchen = state.activeKitchenBarRef != null ? state.activeKitchenBarRef.get() : null;
+        if (kitchen == null || !kitchen.isAttachedToWindow() || kitchen.getVisibility() != View.VISIBLE) {
+            restoreKitchenClipBounds(state);
+            return;
+        }
+        int w = kitchen.getWidth();
+        int h = kitchen.getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        int headerBot = state.activeKitchenFallbackTop;
+        View header = state.activeKitchenHeaderRef != null ? state.activeKitchenHeaderRef.get() : null;
+        int[] loc = new int[2];
+        if (header != null && header.isAttachedToWindow()
+                && header.getVisibility() == View.VISIBLE && header.getHeight() > 0) {
+            header.getLocationInWindow(loc);
+            headerBot = loc[1] + header.getHeight();
+        }
+        kitchen.getLocationInWindow(loc);
+        int clipTop = Math.max(0, Math.min(h, headerBot - loc[1]));
+        if (clipTop > 0) {
+            state.kitchenClipRect.set(0, clipTop, w, h);
+            kitchen.setClipBounds(state.kitchenClipRect);
+        } else if (kitchen.getClipBounds() != null) {
+            kitchen.setClipBounds(null);
+        }
+    }
+
+    private static void restoreKitchenClipBounds(SessionState state) {
+        View kitchen = state.activeKitchenBarRef != null ? state.activeKitchenBarRef.get() : null;
+        if (kitchen != null) {
+            try {
+                if (kitchen.getClipBounds() != null) {
+                    kitchen.setClipBounds(null);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        state.activeKitchenBarRef = null;
+        state.activeKitchenHeaderRef = null;
+        state.activeKitchenFallbackTop = 0;
+    }
+
+    /**
+     * Ensures a newly opened GIF/Sticker/Emoji list starts cleanly below the floating header bar
+     * rather than keeping item 0 anchored at y=0 after {@code paddingTop} increases post-layout.
+     */
+    private static void ensureScrollStartsBelowHeader(
+            ViewGroup sv, int desiredPadTop, ScrollRowSaved saved) {
+        if (sv == null || desiredPadTop <= 0 || sv.isPressed()) return;
+        if (sv.getChildCount() == 0) {
+            if (saved.topSyncRetries < 4) {
+                saved.topSyncRetries++;
+                sv.post(() -> {
+                    if (sv.isAttachedToWindow() && sv.getVisibility() == View.VISIBLE
+                            && !saved.initialTopSynced) {
+                        ensureScrollStartsBelowHeader(sv, sv.getPaddingTop(), saved);
+                    }
+                });
+            }
+            return;
+        }
+        int firstPos = getFirstVisibleAdapterPosition(sv);
+        if (firstPos > 0) {
+            saved.initialTopSynced = true;
+            return;
+        }
+        View firstChild = sv.getChildAt(0);
+        if (firstChild != null && firstChild.getTop() < desiredPadTop - 2) {
+            scrollToTopWithOffset(sv);
+        }
+        saved.initialTopSynced = true;
+    }
+
+    private static int getFirstVisibleAdapterPosition(ViewGroup sv) {
+        try {
+            java.lang.reflect.Method getLm = sv.getClass().getMethod("getLayoutManager");
+            Object lm = getLm.invoke(sv);
+            if (lm == null) {
+                return sv.getScrollY() > 0 ? 1 : 0;
+            }
+            try {
+                java.lang.reflect.Method findFirst = lm.getClass().getMethod("findFirstVisibleItemPosition");
+                Object pos = findFirst.invoke(lm);
+                if (pos instanceof Integer idx) return idx;
+            } catch (NoSuchMethodException ignored) {
+                java.lang.reflect.Method findFirsts =
+                        lm.getClass().getMethod("findFirstVisibleItemPositions", int[].class);
+                Object res = findFirsts.invoke(lm, (Object) null);
+                if (res instanceof int[] arr && arr.length > 0) {
+                    int min = Integer.MAX_VALUE;
+                    for (int v : arr) {
+                        if (v >= 0 && v < min) min = v;
+                    }
+                    return min == Integer.MAX_VALUE ? 0 : min;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return sv.getScrollY() > 0 ? 1 : 0;
+    }
+
+    private static void scrollToTopWithOffset(ViewGroup sv) {
+        try {
+            java.lang.reflect.Method getLm = sv.getClass().getMethod("getLayoutManager");
+            Object lm = getLm.invoke(sv);
+            if (lm != null) {
+                java.lang.reflect.Method scrollTo =
+                        lm.getClass().getMethod("scrollToPositionWithOffset", int.class, int.class);
+                scrollTo.invoke(lm, 0, 0);
+                sv.invalidate();
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            sv.scrollTo(0, 0);
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -2051,6 +2303,7 @@ public final class ColorOs17KeyboardRuntime {
 
     private static boolean restoreFloatingScrollRows(SessionState state) {
         boolean changed = false;
+        restoreKitchenClipBounds(state);
         if (!state.scrollRowStates.isEmpty()) {
             for (Map.Entry<ViewGroup, ScrollRowSaved> e : state.scrollRowStates.entrySet()) {
                 restoreSingleScrollRow(e.getKey(), e.getValue(), true);
@@ -3961,6 +4214,8 @@ public final class ColorOs17KeyboardRuntime {
         final boolean origClipChildren;
         int appliedTop;
         int appliedBottom;
+        boolean initialTopSynced;
+        int topSyncRetries;
 
         ScrollRowSaved(
                 View marginTarget,
@@ -4030,6 +4285,10 @@ public final class ColorOs17KeyboardRuntime {
         WeakReference<ViewGroup> accessPointsBar;
         WeakReference<View> mainHeaderArea;
         WeakReference<View> sizedRootRef;
+        WeakReference<View> activeKitchenBarRef;
+        WeakReference<View> activeKitchenHeaderRef;
+        int activeKitchenFallbackTop;
+        final Rect kitchenClipRect = new Rect();
         int origRootHeight;
         int extendedRootBottomPx;
         int qwertyRootHeight;
