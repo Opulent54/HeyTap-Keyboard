@@ -162,7 +162,7 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         if (w <= 0 || h <= 0) return;
 
         float effTopStrength = topStrength;
-        if (effTopStrength <= 0.002f && customTopBandPx > 0f && hasChildInTopBand(host, customTopBandPx)) {
+        if (effTopStrength <= 0.002f && customTopBandPx > 0f && hasChildInTopBand(host, customTopBandPx, density)) {
             effTopStrength = 1f;
         }
         float effBottomStrength = bottomStrength;
@@ -222,9 +222,9 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         }
     }
 
-    private static boolean hasChildInTopBand(ViewGroup host, float bandPx) {
+    private static boolean hasChildInTopBand(ViewGroup host, float bandPx, float density) {
         int scrollY = host.getScrollY();
-        float limit = scrollY + Math.max(0f, bandPx - 4f);
+        float limit = scrollY + Math.max(0f, bandPx - 18f * density);
         for (int i = 0, c = host.getChildCount(); i < c; i++) {
             View child = host.getChildAt(i);
             if (child == null || child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0.01f) {
