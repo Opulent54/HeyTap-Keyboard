@@ -52,6 +52,10 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
     private Object topStrongNodeObj;
     private Object botSoftNodeObj;
     private Object botStrongNodeObj;
+    private Object softEffectObj;
+    private Object strongEffectObj;
+    private float cachedSoftSigma = -1f;
+    private float cachedStrongSigma = -1f;
 
     private int cachedW = -1;
     private int cachedH = -1;
@@ -132,6 +136,10 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         topStrongNodeObj = null;
         botSoftNodeObj = null;
         botStrongNodeObj = null;
+        softEffectObj = null;
+        strongEffectObj = null;
+        cachedSoftSigma = -1f;
+        cachedStrongSigma = -1f;
     }
 
     private static void discardNode(Object nodeObj) {
@@ -263,8 +271,8 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
         // 1. Record intersecting children into the two edge RenderNodes (O(1) visible edge row).
         capturing = true;
         try {
-            recordEdgeBand(softNode, host, w, softTop, softBand, scrollX, scrollY, BLUR_SOFT_DP * density);
-            recordEdgeBand(strongNode, host, w, strongTop, strongBand, scrollX, scrollY, BLUR_STRONG_DP * density);
+            recordEdgeBand(softNode, host, w, softTop, softBand, scrollX, scrollY, BLUR_SOFT_DP * density, true);
+            recordEdgeBand(strongNode, host, w, strongTop, strongBand, scrollX, scrollY, BLUR_STRONG_DP * density, false);
         } catch (Throwable ignored) {
             renderNodeFailed = true;
             return;
@@ -302,10 +310,25 @@ public final class ScrollEdgeBlurDrawable extends Drawable {
             int bandHeight,
             int scrollX,
             int scrollY,
-            float sigmaPx) {
+            float sigmaPx,
+            boolean isSoft) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
         node.setPosition(0, 0, w, bandHeight);
-        node.setRenderEffect(RenderEffect.createBlurEffect(sigmaPx, sigmaPx, Shader.TileMode.CLAMP));
+        RenderEffect effect;
+        if (isSoft) {
+            if (softEffectObj == null || Math.abs(cachedSoftSigma - sigmaPx) > 0.25f) {
+                softEffectObj = RenderEffect.createBlurEffect(sigmaPx, sigmaPx, Shader.TileMode.CLAMP);
+                cachedSoftSigma = sigmaPx;
+            }
+            effect = (RenderEffect) softEffectObj;
+        } else {
+            if (strongEffectObj == null || Math.abs(cachedStrongSigma - sigmaPx) > 0.25f) {
+                strongEffectObj = RenderEffect.createBlurEffect(sigmaPx, sigmaPx, Shader.TileMode.CLAMP);
+                cachedStrongSigma = sigmaPx;
+            }
+            effect = (RenderEffect) strongEffectObj;
+        }
+        node.setRenderEffect(effect);
 
         RecordingCanvas rc = node.beginRecording(w, bandHeight);
         try {

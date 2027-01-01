@@ -1648,10 +1648,11 @@ public final class ColorOs17KeyboardRuntime {
                 liftBranchAbove(headerArea, marginTarget, root, floatZ, state);
             }
 
-            // Detect Emoji Kitchen bar: collapsible AppBarLayout (res/zNi.xml) or static sibling
-            // above EmojiPickerBodyRecyclerView (res/IH_.xml). Keep it strictly between sv (0dp)
-            // and headerArea (24dp), and clip it cleanly at headerBot so it never overlaps header.
-            KitchenBarInfo kitchen = findEmojiKitchenBar(sv, root, maxTopHeaderH);
+            // Detect Emoji Kitchen bar: collapsible AppBarLayout (res/zNi.xml, ~110dp tall with its
+            // "Emoji Kitchen" title + stickers — taller than the 96dp header cap!) or static
+            // sibling above EmojiPickerBodyRecyclerView (res/IH_.xml).
+            int maxKitchenH = Math.max(Math.round(180f * density), Math.round(rootH * 0.45f));
+            KitchenBarInfo kitchen = findEmojiKitchenBar(sv, root, maxKitchenH);
             if (kitchen != null && kitchen.view != null) {
                 foundKitchenBar = kitchen.view;
                 float kitchenZ = floatZ * 0.5f;
@@ -1661,6 +1662,10 @@ public final class ColorOs17KeyboardRuntime {
                     restoreKitchenClipBounds(state);
                     state.activeKitchenOrigAlpha = kitchen.view.getAlpha();
                     state.hasActiveKitchenOrigAlpha = true;
+                    state.lastKitchenClipTop = -1;
+                    state.lastKitchenClipW = -1;
+                    state.lastKitchenClipH = -1;
+                    state.lastKitchenAlpha = -1f;
                 }
                 state.activeKitchenBarRef = new WeakReference<>(kitchen.view);
                 state.activeKitchenHeaderRef = headerArea != null ? new WeakReference<>(headerArea) : null;
@@ -1690,13 +1695,13 @@ public final class ColorOs17KeyboardRuntime {
             int rawTopOverlap = Math.max(0, unbledTop - rootTop);
             int topOverlap;
             if (kitchen != null && kitchen.view != null) {
-                // AppBarLayout (res/zNi.xml): constant header-only overlap eliminates scroll thrash
+                // AppBarLayout (res/zNi.xml): constant header-only overlap eliminates bouncing
                 // while allowing emojis to bleed behind headerArea once Kitchen collapses.
                 // Static sibling (res/IH_.xml): bleed behind Kitchen bar height (clipped at headerBot).
                 if (kitchen.isAppBarLayout) {
                     topOverlap = headerOnlyOverlap;
                 } else {
-                    topOverlap = clampInt(kitchen.view.getHeight(), 0, maxTopHeaderH);
+                    topOverlap = clampInt(kitchen.view.getHeight(), 0, maxKitchenH);
                 }
             } else {
                 boolean allowTopBleed = (!isWrapContent || canScroll)
@@ -1804,7 +1809,13 @@ public final class ColorOs17KeyboardRuntime {
             // Clip sv strictly to its own [0,0,w,h] bounds so children can never escape past
             // sv.bottom onto FixedHeightNavigationRow when CoordinatorLayout is unclipped.
             if (sv.getWidth() > 0 && sv.getHeight() > 0 && (topOverlap > 0 || botPadOverlap > 0)) {
-                sv.setClipBounds(new Rect(0, 0, sv.getWidth(), sv.getHeight()));
+                int sw = sv.getWidth();
+                int sh = sv.getHeight();
+                if (saved.lastClipW != sw || saved.lastClipH != sh) {
+                    sv.setClipBounds(new Rect(0, 0, sw, sh));
+                    saved.lastClipW = sw;
+                    saved.lastClipH = sh;
+                }
             }
             saved.appliedTop = topOverlap;
             saved.appliedBottom = botMarginOverlap;
@@ -1944,11 +1955,6 @@ public final class ColorOs17KeyboardRuntime {
         return null;
     }
 
-    /**
-     * R8-safe check for whether {@code view} is laid out by Gboard's
-     * EmojiPickerViewScrollingBehavior (since CoordinatorLayout.LayoutParams.getBehavior() is
-     * obfuscated in release Gboard builds).
-     */
     private static boolean isManagedByEmojiScrollingBehavior(View view) {
         if (view == null) return false;
         if (view.getClass().getName().endsWith(".EmojiPickerBodyRecyclerView")
@@ -1956,28 +1962,13 @@ public final class ColorOs17KeyboardRuntime {
                 && view.getParent().getClass().getName().endsWith(".CoordinatorLayout")) {
             return true;
         }
-        ViewGroup.LayoutParams lp = view.getLayoutParams();
-        if (lp == null) return false;
-        try {
-            for (java.lang.reflect.Field f : lp.getClass().getDeclaredFields()) {
-                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
-                Class<?> ft = f.getType();
-                if (ft.isPrimitive() || ft == View.class || ft == android.graphics.Rect.class) continue;
-                f.setAccessible(true);
-                Object val = f.get(lp);
-                if (val != null && val.getClass().getName().endsWith(".EmojiPickerViewScrollingBehavior")) {
-                    return true;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
         return false;
     }
 
     /**
      * Clips AND fades the active Emoji Kitchen bar strictly below headerArea on every pre-draw
      * frame so a collapsing AppBarLayout can never paint over the floating top header icons on
-     * any GPU/RenderNode implementation.
+     * any GPU/RenderNode implementation. Caches last clip/alpha to avoid redundant invalidations.
      */
     private static void updateKitchenClipBounds(SessionState state) {
         View kitchen = state.activeKitchenBarRef != null ? state.activeKitchenBarRef.get() : null;
@@ -1991,7 +1982,7 @@ public final class ColorOs17KeyboardRuntime {
 
         int headerBot = state.activeKitchenFallbackTop;
         View header = state.activeKitchenHeaderRef != null ? state.activeKitchenHeaderRef.get() : null;
-        int[] loc = new int[2];
+        int[] loc = state.tmpWinLoc;
         if (header != null && header.isAttachedToWindow()
                 && header.getVisibility() == View.VISIBLE && header.getHeight() > 0) {
             header.getLocationInWindow(loc);
@@ -2000,21 +1991,38 @@ public final class ColorOs17KeyboardRuntime {
         kitchen.getLocationInWindow(loc);
         int clipTop = Math.max(0, Math.min(h, headerBot - loc[1]));
         if (clipTop > 0) {
-            kitchen.setClipBounds(new Rect(0, clipTop, w, h));
-            if (kitchen instanceof ViewGroup kvg) {
-                kvg.setClipChildren(true);
-                kvg.setClipToPadding(true);
+            if (state.lastKitchenClipTop != clipTop
+                    || state.lastKitchenClipW != w
+                    || state.lastKitchenClipH != h) {
+                kitchen.setClipBounds(new Rect(0, clipTop, w, h));
+                if (kitchen instanceof ViewGroup kvg) {
+                    if (!kvg.getClipChildren()) kvg.setClipChildren(true);
+                    if (!kvg.getClipToPadding()) kvg.setClipToPadding(true);
+                }
+                state.lastKitchenClipTop = clipTop;
+                state.lastKitchenClipW = w;
+                state.lastKitchenClipH = h;
             }
-            float fade = clipTop >= h * 0.72f
+            float fade = clipTop >= h * 0.68f
                     ? 0f
-                    : Math.max(0f, 1f - (clipTop / Math.max(1f, h * 0.55f)));
-            kitchen.setAlpha(state.activeKitchenOrigAlpha * fade);
-        } else {
-            if (kitchen.getClipBounds() != null) {
-                kitchen.setClipBounds(null);
+                    : Math.max(0f, 1f - (clipTop / Math.max(1f, h * 0.50f)));
+            float desiredAlpha = state.activeKitchenOrigAlpha * fade;
+            if (Math.abs(state.lastKitchenAlpha - desiredAlpha) > 0.01f) {
+                kitchen.setAlpha(desiredAlpha);
+                state.lastKitchenAlpha = desiredAlpha;
             }
-            if (Math.abs(kitchen.getAlpha() - state.activeKitchenOrigAlpha) > 0.01f) {
+        } else {
+            if (state.lastKitchenClipTop != 0) {
+                if (kitchen.getClipBounds() != null) {
+                    kitchen.setClipBounds(null);
+                }
+                state.lastKitchenClipTop = 0;
+                state.lastKitchenClipW = w;
+                state.lastKitchenClipH = h;
+            }
+            if (Math.abs(state.lastKitchenAlpha - state.activeKitchenOrigAlpha) > 0.01f) {
                 kitchen.setAlpha(state.activeKitchenOrigAlpha);
+                state.lastKitchenAlpha = state.activeKitchenOrigAlpha;
             }
         }
     }
@@ -2037,12 +2045,16 @@ public final class ColorOs17KeyboardRuntime {
         state.activeKitchenFallbackTop = 0;
         state.hasActiveKitchenOrigAlpha = false;
         state.activeKitchenOrigAlpha = 1f;
+        state.lastKitchenClipTop = -1;
+        state.lastKitchenClipW = -1;
+        state.lastKitchenClipH = -1;
+        state.lastKitchenAlpha = -1f;
     }
 
     /**
      * Keeps each active scroll view's clipBounds synced to its live [0,0,w,h] on every pre-draw
      * frame so children cannot leak past sv.bottom onto FixedHeightNavigationRow while an ancestor
-     * CoordinatorLayout is unclipped.
+     * CoordinatorLayout is unclipped. Zero allocations when dimensions haven't changed.
      */
     private static void updateScrollClipBounds(SessionState state) {
         if (state.scrollRowStates.isEmpty()) return;
@@ -2054,9 +2066,10 @@ public final class ColorOs17KeyboardRuntime {
             int w = sv.getWidth();
             int h = sv.getHeight();
             if (w <= 0 || h <= 0) continue;
-            Rect cur = sv.getClipBounds();
-            if (cur == null || cur.left != 0 || cur.top != 0 || cur.right != w || cur.bottom != h) {
+            if (s.lastClipW != w || s.lastClipH != h) {
                 sv.setClipBounds(new Rect(0, 0, w, h));
+                s.lastClipW = w;
+                s.lastClipH = h;
             }
         }
     }
@@ -2090,7 +2103,7 @@ public final class ColorOs17KeyboardRuntime {
     /**
      * Extends tight ancestor containers wrapping {@code footerBar} (e.g. CoordinatorLayout,
      * SoftKeyboardView, KeyboardViewHolder) down to {@code navStripTop} when Emoji leaves a
-     * ~48dp empty black gap above the v --- kb strip.
+     * ~48dp empty black gap above the v --- kb strip. Capped per container to prevent layout loops.
      */
     private static boolean extendFooterContainersToNavStrip(
             View footerBar,
@@ -2099,7 +2112,7 @@ public final class ColorOs17KeyboardRuntime {
             SessionState state,
             int maxExtendPx) {
         boolean changed = false;
-        int[] loc = new int[2];
+        int[] loc = state.tmpWinLoc;
         View cur = footerBar.getParent() instanceof View p ? p : null;
         for (int depth = 0; depth < 6 && cur != null && cur != root; depth++) {
             String cls = cur.getClass().getName();
@@ -2108,6 +2121,12 @@ public final class ColorOs17KeyboardRuntime {
                     || cls.endsWith(".KeyboardViewHolder")
                     || cls.endsWith(".KeyboardHolder");
             if (isEligible && cur.getHeight() > 0 && cur.getLayoutParams() != null) {
+                Integer attemptsObj = state.extendedFooterAttempts.get(cur);
+                int attempts = attemptsObj != null ? attemptsObj : 0;
+                if (attempts >= 3) {
+                    cur = cur.getParent() instanceof View np ? np : null;
+                    continue;
+                }
                 cur.getLocationInWindow(loc);
                 int curBot = loc[1] + cur.getHeight();
                 int gap = navStripTop - curBot;
@@ -2120,6 +2139,7 @@ public final class ColorOs17KeyboardRuntime {
                     if (lp.height != desiredH) {
                         lp.height = desiredH;
                         cur.setLayoutParams(lp);
+                        state.extendedFooterAttempts.put(cur, attempts + 1);
                         changed = true;
                     }
                 }
@@ -2130,20 +2150,22 @@ public final class ColorOs17KeyboardRuntime {
     }
 
     private static void restoreFooterContainers(SessionState state) {
-        if (state.extendedFooterContainers.isEmpty()) return;
-        for (Map.Entry<View, Integer> e : state.extendedFooterContainers.entrySet()) {
-            try {
-                View v = e.getKey();
-                int origH = e.getValue();
-                ViewGroup.LayoutParams lp = v.getLayoutParams();
-                if (lp != null && lp.height != origH) {
-                    lp.height = origH;
-                    v.setLayoutParams(lp);
+        if (!state.extendedFooterContainers.isEmpty()) {
+            for (Map.Entry<View, Integer> e : state.extendedFooterContainers.entrySet()) {
+                try {
+                    View v = e.getKey();
+                    int origH = e.getValue();
+                    ViewGroup.LayoutParams lp = v.getLayoutParams();
+                    if (lp != null && lp.height != origH) {
+                        lp.height = origH;
+                        v.setLayoutParams(lp);
+                    }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
+            state.extendedFooterContainers.clear();
         }
-        state.extendedFooterContainers.clear();
+        state.extendedFooterAttempts.clear();
     }
 
     /**
@@ -2169,22 +2191,23 @@ public final class ColorOs17KeyboardRuntime {
             saved.topSyncRetries++;
             final int targetPad = desiredPadTop;
             sv.post(() -> {
-                if (!sv.isAttachedToWindow() || sv.getVisibility() != View.VISIBLE
-                        || sv.isPressed() || saved.initialTopSynced) {
-                    return;
-                }
-                int livePad = Math.max(targetPad, sv.getPaddingTop());
-                if (sv.getChildCount() == 0) {
-                    ensureScrollStartsBelowHeader(sv, livePad, saved, density);
-                    return;
-                }
-                View first = sv.getChildAt(0);
-                int delta = livePad - (first != null ? first.getTop() : livePad);
-                if (delta > 2 && delta <= livePad + Math.round(24f * density)) {
-                    alignChildrenBelowPaddingTop(sv, livePad);
+                try {
+                    if (!sv.isAttachedToWindow() || sv.getVisibility() != View.VISIBLE
+                            || sv.isPressed() || saved.initialTopSynced) {
+                        return;
+                    }
+                    int livePad = Math.max(targetPad, sv.getPaddingTop());
+                    if (sv.getChildCount() == 0) {
+                        ensureScrollStartsBelowHeader(sv, livePad, saved, density);
+                        return;
+                    }
+                    View first = sv.getChildAt(0);
+                    int delta = livePad - (first != null ? first.getTop() : livePad);
+                    if (delta > 2 && delta <= livePad + Math.round(24f * density)) {
+                        alignChildrenBelowPaddingTop(sv, livePad);
+                    }
                     saved.initialTopSynced = true;
-                } else {
-                    saved.initialTopSynced = true;
+                } catch (Throwable ignored) {
                 }
             });
         } else {
@@ -4374,6 +4397,8 @@ public final class ColorOs17KeyboardRuntime {
         int appliedBottom;
         boolean initialTopSynced;
         int topSyncRetries;
+        int lastClipW = -1;
+        int lastClipH = -1;
 
         ScrollRowSaved(
                 View marginTarget,
@@ -4448,7 +4473,13 @@ public final class ColorOs17KeyboardRuntime {
         int activeKitchenFallbackTop;
         float activeKitchenOrigAlpha = 1f;
         boolean hasActiveKitchenOrigAlpha;
+        int lastKitchenClipTop = -1;
+        int lastKitchenClipW = -1;
+        int lastKitchenClipH = -1;
+        float lastKitchenAlpha = -1f;
+        final int[] tmpWinLoc = new int[2];
         final Map<View, Integer> extendedFooterContainers = new IdentityHashMap<>();
+        final Map<View, Integer> extendedFooterAttempts = new IdentityHashMap<>();
         int origRootHeight;
         int extendedRootBottomPx;
         int qwertyRootHeight;

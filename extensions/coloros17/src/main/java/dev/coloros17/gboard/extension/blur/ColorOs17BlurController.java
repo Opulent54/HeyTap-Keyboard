@@ -82,6 +82,8 @@ public final class ColorOs17BlurController {
     private int navAppliedHostW = -1;
     private int navAppliedPanelFill = 0;
     private boolean navStripJoined;
+    private int navBlurFailCount;
+    private static final int MAX_NAV_BLUR_FAILURES = 2;
 
     private boolean coexistingWithExternalBlur;
     private boolean firstCommitScheduled;
@@ -336,7 +338,8 @@ public final class ColorOs17BlurController {
             }
             boolean wantBlur = cfg.effectiveBlur(keyboardRoot.getContext())
                     && isCrossWindowBlurSupported(keyboardRoot.getContext())
-                    && BLUR_FAILURES.get() < MAX_BLUR_FAILURES;
+                    && BLUR_FAILURES.get() < MAX_BLUR_FAILURES
+                    && navBlurFailCount < MAX_NAV_BLUR_FAILURES;
             if (wantBlur && (navRawBlurDrawable == null || navStripView.getBackground() != navCompositeBackground)) {
                 return false;
             }
@@ -543,7 +546,10 @@ public final class ColorOs17BlurController {
                 return false;
             }
             Object token = parent.getWindowToken();
-            boolean wantBlur = blurRadiusPx > 0;
+            if (token != null && navWindowToken != null && token != navWindowToken) {
+                navBlurFailCount = 0;
+            }
+            boolean wantBlur = blurRadiusPx > 0 && navBlurFailCount < MAX_NAV_BLUR_FAILURES;
             boolean needCreate = (navStripParent != parent)
                     || navStripView == null
                     || navStripView.getParent() != parent
@@ -578,12 +584,16 @@ public final class ColorOs17BlurController {
                     if (blur != null) {
                         composite = new SafeBlurLayerDrawable(blur, tint);
                         composite.setBlurFailureListener(err -> {
-                            Log.w(TAG, "Nav strip blur failed; falling back to tint", err);
+                            navBlurFailCount++;
+                            Log.w(TAG, "Nav strip blur failed (" + navBlurFailCount + "); falling back to tint", err);
                             stripView.post(() -> {
-                                if (navStripView == stripView) {
-                                    navRawBlurDrawable = null;
-                                    navCompositeBackground = null;
-                                    stripView.setBackground(navTintDrawable);
+                                try {
+                                    if (navStripView == stripView) {
+                                        navRawBlurDrawable = null;
+                                        navCompositeBackground = null;
+                                        stripView.setBackground(navTintDrawable);
+                                    }
+                                } catch (Throwable ignored) {
                                 }
                             });
                         });
