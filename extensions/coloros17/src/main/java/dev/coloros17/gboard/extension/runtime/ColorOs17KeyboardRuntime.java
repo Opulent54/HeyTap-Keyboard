@@ -1577,6 +1577,12 @@ public final class ColorOs17KeyboardRuntime {
             return true;
         }
 
+        // Fallback: if no .keyboard-header-area* tag was matched (e.g. Stickers res/7NI.xml uses
+        // ScrollableNavigationView), resolve the topmost visible ScrollableNavigationView.
+        if (headerArea == null || !headerArea.isAttachedToWindow() || headerArea.getVisibility() != View.VISIBLE) {
+            headerArea = findTopScrollableHeader(root, rootTop, rootH, density);
+        }
+
         // Always keep top header transparent and elevated strictly above all scrolling content.
         if (headerArea != null && headerArea.isAttachedToWindow() && headerArea.getVisibility() == View.VISIBLE) {
             clearNonGlassContainerTree(headerArea, state, 4);
@@ -1585,12 +1591,22 @@ public final class ColorOs17KeyboardRuntime {
         }
 
         int safeNavBot = decorBot - navGapPx;
-        boolean hasFooterTabs = hasVisibleKind(state, KIND_EXPRESSION_TAB);
+        boolean hasFooterTabs = hasVisibleKind(state, KIND_EXPRESSION_TAB)
+                || hasVisibleClassBySuffix(root, ".FixedHeightNavigationRow");
         int minPrimaryW = Math.round(rootW * 0.65f);
         int minPrimaryH = Math.round(rootH * 0.30f);
         Map<ViewGroup, Boolean> activePanels = new IdentityHashMap<>();
+        Map<View, Boolean> adjustedMargins = new IdentityHashMap<>();
+        Map<View, ScrollRowSaved> marginSaved = new IdentityHashMap<>();
+        for (ScrollRowSaved existing : state.scrollRowStates.values()) {
+            View existingMt = existing.marginTarget != null ? existing.marginTarget.get() : null;
+            if (existingMt != null && !marginSaved.containsKey(existingMt)) {
+                marginSaved.put(existingMt, existing);
+            }
+        }
         int[] svLoc = new int[2];
         int[] sibLoc = new int[2];
+        int[] mtLoc = new int[2];
 
         for (int i = 0, n = state.scrollablePanels.size(); i < n; i++) {
             ViewGroup sv = state.scrollablePanels.get(i).get();
@@ -1598,22 +1614,41 @@ public final class ColorOs17KeyboardRuntime {
                 continue;
             }
             ScrollRowSaved saved = state.scrollRowStates.get(sv);
-            int prevTop = saved != null ? saved.appliedTop : 0;
-            int prevBot = saved != null ? saved.appliedBottom : 0;
+            View marginTarget = saved != null && saved.marginTarget != null
+                    ? saved.marginTarget.get()
+                    : resolveMarginBleedTarget(sv, root);
+            if (marginTarget == null || !(marginTarget.getLayoutParams() instanceof ViewGroup.MarginLayoutParams)) {
+                state.scrollEdgeBlur.attachOrUpdate(sv, panelFillArgb, enableScrollBlur, density, 0f, 0f);
+                continue;
+            }
+
+            ScrollRowSaved marginOwner = marginSaved.get(marginTarget);
+            int prevTop = marginOwner != null ? marginOwner.appliedTop : (saved != null ? saved.appliedTop : 0);
+            int prevBot = marginOwner != null ? marginOwner.appliedBottom : (saved != null ? saved.appliedBottom : 0);
             int unbledH = sv.getHeight() - prevTop - prevBot;
-            boolean hasMarginLp = sv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams;
-            boolean isPrimary = sv.getWidth() >= minPrimaryW && unbledH >= minPrimaryH && hasMarginLp;
+            boolean isPrimary = sv.getWidth() >= minPrimaryW && unbledH >= minPrimaryH;
             if (!isPrimary) {
                 state.scrollEdgeBlur.attachOrUpdate(sv, panelFillArgb, enableScrollBlur, density, 0f, 0f);
                 continue;
             }
 
-            sv.getLocationInWindow(svLoc);
-            int unbledTop = svLoc[1] + prevTop;
-            int unbledBot = svLoc[1] + sv.getHeight() - prevBot;
+            // Ensure headerArea's ancestor branch (e.g. KeyboardViewHolder 40) sits strictly above
+            // sv's/marginTarget's branch (e.g. KeyboardViewHolder 43 holding Emoji Kitchen).
+            if (headerArea != null && headerArea.isAttachedToWindow()) {
+                liftBranchAbove(headerArea, marginTarget, root, floatZ, state);
+            }
 
-            ViewGroup.MarginLayoutParams curMlp = (ViewGroup.MarginLayoutParams) sv.getLayoutParams();
-            int origLpHeight = saved != null ? saved.origHeight : curMlp.height;
+            sv.getLocationInWindow(svLoc);
+            marginTarget.getLocationInWindow(mtLoc);
+            int unbledTop = (marginTarget == sv ? svLoc[1] : mtLoc[1]) + prevTop;
+            int unbledBot = (marginTarget == sv
+                    ? (svLoc[1] + sv.getHeight())
+                    : (mtLoc[1] + marginTarget.getHeight())) - prevBot;
+
+            ViewGroup.MarginLayoutParams curMlp = (ViewGroup.MarginLayoutParams) marginTarget.getLayoutParams();
+            int origLpHeight = marginOwner != null
+                    ? marginOwner.origHeight
+                    : (saved != null ? saved.origHeight : curMlp.height);
             boolean isWrapContent = origLpHeight == ViewGroup.LayoutParams.WRAP_CONTENT;
             boolean canScroll = false;
             try {
@@ -1627,11 +1662,12 @@ public final class ColorOs17KeyboardRuntime {
                     && rawTopOverlap <= maxTopHeaderH;
             int topOverlap = allowTopBleed ? rawTopOverlap : 0;
 
-            View footerBar = findFooterBarNearBottom(sv, root, unbledBot, density);
+            View footerBar = findFooterBarNearBottom(marginTarget, root, unbledBot, density);
             boolean hasFooter = hasFooterTabs || footerBar != null;
             if (footerBar != null) {
-                clearNonGlassContainerTree(footerBar, state, 2);
+                clearNonGlassContainerTree(footerBar, state, 3);
                 liftFloatingView(footerBar, floatZ, state);
+                liftBranchAbove(footerBar, marginTarget, root, floatZ, state);
             }
 
             int targetBot = (state.extendedRootBottomPx <= 0 && decorBot - (rootTop + rootH) > maxRootExtend)
@@ -1651,29 +1687,39 @@ public final class ColorOs17KeyboardRuntime {
 
             activePanels.put(sv, Boolean.TRUE);
             if (saved == null) {
+                int origTopM = marginOwner != null ? marginOwner.origTopMargin : curMlp.topMargin;
+                int origBotM = marginOwner != null ? marginOwner.origBottomMargin : curMlp.bottomMargin;
+                int origH = marginOwner != null ? marginOwner.origHeight : curMlp.height;
                 saved = new ScrollRowSaved(
-                        curMlp.topMargin, curMlp.bottomMargin, curMlp.height,
+                        marginTarget,
+                        origTopM, origBotM, origH,
                         sv.getPaddingLeft(), sv.getPaddingTop(), sv.getPaddingRight(), sv.getPaddingBottom(),
                         sv.getClipToPadding(), sv.getClipChildren());
                 state.scrollRowStates.put(sv, saved);
             }
+            if (!marginSaved.containsKey(marginTarget)) {
+                marginSaved.put(marginTarget, saved);
+            }
 
             boolean needUpdate = (topOverlap != saved.appliedTop || botMarginOverlap != saved.appliedBottom);
-            int desiredTopMargin = saved.origTopMargin - topOverlap;
-            int desiredBotMargin = saved.origBottomMargin - botMarginOverlap;
-            int desiredHeight = saved.origHeight > 0
-                    ? saved.origHeight + topOverlap + botMarginOverlap
-                    : saved.origHeight;
-            if (curMlp.topMargin != desiredTopMargin
-                    || curMlp.bottomMargin != desiredBotMargin
-                    || (saved.origHeight > 0 && curMlp.height != desiredHeight)) {
-                curMlp.topMargin = desiredTopMargin;
-                curMlp.bottomMargin = desiredBotMargin;
-                if (saved.origHeight > 0) {
-                    curMlp.height = desiredHeight;
+            if (!adjustedMargins.containsKey(marginTarget)) {
+                adjustedMargins.put(marginTarget, Boolean.TRUE);
+                int desiredTopMargin = saved.origTopMargin - topOverlap;
+                int desiredBotMargin = saved.origBottomMargin - botMarginOverlap;
+                int desiredHeight = saved.origHeight > 0
+                        ? saved.origHeight + topOverlap + botMarginOverlap
+                        : saved.origHeight;
+                if (curMlp.topMargin != desiredTopMargin
+                        || curMlp.bottomMargin != desiredBotMargin
+                        || (saved.origHeight > 0 && curMlp.height != desiredHeight)) {
+                    curMlp.topMargin = desiredTopMargin;
+                    curMlp.bottomMargin = desiredBotMargin;
+                    if (saved.origHeight > 0) {
+                        curMlp.height = desiredHeight;
+                    }
+                    marginTarget.setLayoutParams(curMlp);
+                    needUpdate = true;
                 }
-                sv.setLayoutParams(curMlp);
-                needUpdate = true;
             }
 
             int desiredPadTop = saved.origPadTop + topOverlap;
@@ -1701,9 +1747,9 @@ public final class ColorOs17KeyboardRuntime {
 
             clearNonGlassBackground(sv, state);
 
-            // Unclip ancestors up to root (preserving bottom-padding clipping for footers)
-            // and keep header-zone sibling backgrounds transparent WITHOUT lifting arbitrary
-            // siblings like the Emoji Kitchen strip above headerArea.
+            // Unclip ancestors from sv up to root (handles CategoryViewPager wrapping sv!)
+            // preserving bottom-padding clipping for footers, and keep header-zone sibling
+            // backgrounds transparent WITHOUT lifting arbitrary siblings like Emoji Kitchen.
             View cur = sv;
             for (int depth = 0; depth < 18 && cur != null && cur != root; depth++) {
                 android.view.ViewParent parentObj = cur.getParent();
@@ -1756,7 +1802,10 @@ public final class ColorOs17KeyboardRuntime {
             Map.Entry<ViewGroup, ScrollRowSaved> entry = it.next();
             ViewGroup sv = entry.getKey();
             if (!activePanels.containsKey(sv)) {
-                restoreSingleScrollRow(sv, entry.getValue());
+                ScrollRowSaved s = entry.getValue();
+                View mt = s.marginTarget != null ? s.marginTarget.get() : sv;
+                boolean restoreMargins = mt == null || !adjustedMargins.containsKey(mt);
+                restoreSingleScrollRow(sv, s, restoreMargins);
                 it.remove();
                 changed = true;
             }
@@ -1765,32 +1814,135 @@ public final class ColorOs17KeyboardRuntime {
     }
 
     /**
-     * Finds a bottom expression footer bar (e.g. ABC | Emoji | GIF | Sticker | ;- | Backspace),
-     * including overlapping FrameLayout footers like res/5mh.xml whose top sits above unbledBot.
+     * Resolves the view whose LayoutParams actually support margins. RecyclerViews placed directly
+     * inside CategoryViewPager / ViewPager use ViewPager.LayoutParams (not MarginLayoutParams),
+     * so we walk up to the CategoryViewPager itself for margin bleed while keeping padding & blur
+     * directly on the scrolling RecyclerView.
+     */
+    private static View resolveMarginBleedTarget(ViewGroup sv, View root) {
+        if (sv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            return sv;
+        }
+        android.view.ViewParent p = sv.getParent();
+        for (int depth = 0; depth < 4 && p instanceof View vg && p != root; depth++) {
+            String cls = vg.getClass().getName();
+            if (cls.endsWith(".CategoryViewPager") || cls.endsWith("ViewPager")) {
+                if (vg.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    return vg;
+                }
+            }
+            p = vg.getParent();
+        }
+        return null;
+    }
+
+    private static View findTopScrollableHeader(View root, int rootTop, int rootH, float density) {
+        int maxH = Math.round(120f * density);
+        int maxTopOffset = rootH / 3;
+        int[] loc = new int[2];
+        return findTopScrollableHeaderRec(root, rootTop, maxTopOffset, maxH, loc);
+    }
+
+    private static View findTopScrollableHeaderRec(
+            View view, int rootTop, int maxTopOffset, int maxH, int[] loc) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return null;
+        if (view.getClass().getName().endsWith(".ScrollableNavigationView")
+                && view.getHeight() > 0 && view.getHeight() <= maxH) {
+            view.getLocationInWindow(loc);
+            if (loc[1] - rootTop <= maxTopOffset) {
+                return view;
+            }
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                View hit = findTopScrollableHeaderRec(vg.getChildAt(i), rootTop, maxTopOffset, maxH, loc);
+                if (hit != null) return hit;
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasVisibleClassBySuffix(View view, String suffix) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return false;
+        if (view.getClass().getName().endsWith(suffix)) {
+            return true;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                if (hasVisibleClassBySuffix(vg.getChildAt(i), suffix)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Lifts the direct child of the lowest common ancestor (LCA) of {@code floatingView} and
+     * {@code contentView} on {@code floatingView}'s branch, so cross-container headers (such as
+     * KeyboardViewHolder 40 vs KeyboardViewHolder 43 holding Emoji Kitchen) always sort strictly
+     * above scrolling content in Android's RenderNode Z-ordering.
+     */
+    private static void liftBranchAbove(
+            View floatingView,
+            View contentView,
+            View root,
+            float targetZ,
+            SessionState state) {
+        if (floatingView == null || contentView == null || floatingView == contentView) return;
+        Map<View, Boolean> contentAncestors = new IdentityHashMap<>();
+        View cCur = contentView;
+        for (int depth = 0; depth < 24 && cCur != null; depth++) {
+            contentAncestors.put(cCur, Boolean.TRUE);
+            if (cCur == root) break;
+            android.view.ViewParent p = cCur.getParent();
+            cCur = (p instanceof View pv) ? pv : null;
+        }
+        View fCur = floatingView;
+        for (int depth = 0; depth < 24 && fCur != null && fCur != root; depth++) {
+            android.view.ViewParent p = fCur.getParent();
+            if (!(p instanceof View pv)) break;
+            if (contentAncestors.containsKey(pv)) {
+                liftFloatingView(fCur, targetZ, state);
+                return;
+            }
+            fCur = pv;
+        }
+    }
+
+    /**
+     * Finds a bottom expression footer bar (e.g. FixedHeightNavigationRow holding
+     * ABC | Emoji | GIF | Sticker | ;- | Backspace), including 0dp XML-height rows and
+     * overlapping FrameLayout footers like res/5mh.xml.
      */
     private static View findFooterBarNearBottom(
-            ViewGroup sv,
+            View target,
             View root,
             int unbledBot,
             float density) {
         int minH = Math.round(28f * density);
-        int maxH = Math.round(84f * density);
+        int maxH = Math.round(88f * density);
         int botTol = Math.round(24f * density);
-        int maxTopDist = Math.round(110f * density);
+        int maxTopDist = Math.round(112f * density);
         int[] sibLoc = new int[2];
-        View cur = sv;
+        View cur = target;
         for (int depth = 0; depth < 14 && cur != null && cur != root; depth++) {
             android.view.ViewParent parentObj = cur.getParent();
             if (!(parentObj instanceof ViewGroup parent)) break;
             for (int j = 0, c = parent.getChildCount(); j < c; j++) {
                 View sib = parent.getChildAt(j);
-                if (sib == cur || sib.getVisibility() != View.VISIBLE
-                        || sib.getHeight() < minH || sib.getHeight() > maxH) {
+                if (sib == cur || sib.getVisibility() != View.VISIBLE) {
                     continue;
+                }
+                if (sib.getClass().getName().endsWith(".FixedHeightNavigationRow")) {
+                    return sib;
                 }
                 Object rawTag = sib.getTag();
                 if (rawTag instanceof String tag && tag.contains(".navbar.for-expression-footer")) {
                     return sib;
+                }
+                if (sib.getHeight() < minH || sib.getHeight() > maxH) {
+                    continue;
                 }
                 sib.getLocationInWindow(sibLoc);
                 int sibTop = sibLoc[1];
@@ -1901,7 +2053,7 @@ public final class ColorOs17KeyboardRuntime {
         boolean changed = false;
         if (!state.scrollRowStates.isEmpty()) {
             for (Map.Entry<ViewGroup, ScrollRowSaved> e : state.scrollRowStates.entrySet()) {
-                restoreSingleScrollRow(e.getKey(), e.getValue());
+                restoreSingleScrollRow(e.getKey(), e.getValue(), true);
                 changed = true;
             }
             state.scrollRowStates.clear();
@@ -1931,19 +2083,23 @@ public final class ColorOs17KeyboardRuntime {
         return changed;
     }
 
-    private static void restoreSingleScrollRow(ViewGroup sv, ScrollRowSaved s) {
+    private static void restoreSingleScrollRow(
+            ViewGroup sv, ScrollRowSaved s, boolean restoreMargins) {
         if (sv == null || s == null) return;
         try {
-            if (sv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp) {
-                if (mlp.topMargin != s.origTopMargin
-                        || mlp.bottomMargin != s.origBottomMargin
-                        || (s.origHeight > 0 && mlp.height != s.origHeight)) {
-                    mlp.topMargin = s.origTopMargin;
-                    mlp.bottomMargin = s.origBottomMargin;
-                    if (s.origHeight > 0) {
-                        mlp.height = s.origHeight;
+            if (restoreMargins) {
+                View mt = s.marginTarget != null ? s.marginTarget.get() : sv;
+                if (mt != null && mt.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp) {
+                    if (mlp.topMargin != s.origTopMargin
+                            || mlp.bottomMargin != s.origBottomMargin
+                            || (s.origHeight > 0 && mlp.height != s.origHeight)) {
+                        mlp.topMargin = s.origTopMargin;
+                        mlp.bottomMargin = s.origBottomMargin;
+                        if (s.origHeight > 0) {
+                            mlp.height = s.origHeight;
+                        }
+                        mt.setLayoutParams(mlp);
                     }
-                    sv.setLayoutParams(mlp);
                 }
             }
             sv.setPadding(s.origPadLeft, s.origPadTop, s.origPadRight, s.origPadBottom);
@@ -3793,6 +3949,7 @@ public final class ColorOs17KeyboardRuntime {
     }
 
     private static final class ScrollRowSaved {
+        final WeakReference<View> marginTarget;
         final int origTopMargin;
         final int origBottomMargin;
         final int origHeight;
@@ -3806,6 +3963,7 @@ public final class ColorOs17KeyboardRuntime {
         int appliedBottom;
 
         ScrollRowSaved(
+                View marginTarget,
                 int origTopMargin,
                 int origBottomMargin,
                 int origHeight,
@@ -3815,6 +3973,7 @@ public final class ColorOs17KeyboardRuntime {
                 int origPadBottom,
                 boolean origClipToPadding,
                 boolean origClipChildren) {
+            this.marginTarget = new WeakReference<>(marginTarget);
             this.origTopMargin = origTopMargin;
             this.origBottomMargin = origBottomMargin;
             this.origHeight = origHeight;
