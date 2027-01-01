@@ -1537,10 +1537,10 @@ public final class ColorOs17KeyboardRuntime {
         int currentRootBot = rootTop + rootH;
 
         int maxRootExtend = Math.round(96f * density);
-        int maxTopHeaderH = Math.round(88f * density);
+        int maxTopHeaderH = Math.round(96f * density);
         int maxBotOverlap = Math.round(140f * density);
         int maxFloatH = Math.round(120f * density);
-        float floatZ = 16f * density;
+        float floatZ = 24f * density;
         float bandPadPx = 16f * density;
 
         // 1. Measure nav gap only while root is unextended to prevent doubling/oscillation.
@@ -1577,9 +1577,10 @@ public final class ColorOs17KeyboardRuntime {
             return true;
         }
 
-        // Always keep top header transparent and elevated above all scrolling content.
+        // Always keep top header transparent and elevated strictly above all scrolling content.
         if (headerArea != null && headerArea.isAttachedToWindow() && headerArea.getVisibility() == View.VISIBLE) {
-            clearNonGlassContainerTree(headerArea, state, 3);
+            clearNonGlassContainerTree(headerArea, state, 4);
+            clearHeaderScrimViews(headerArea, state);
             liftFloatingView(headerArea, floatZ, state);
         }
 
@@ -1700,7 +1701,9 @@ public final class ColorOs17KeyboardRuntime {
 
             clearNonGlassBackground(sv, state);
 
-            // Unclip ancestors up to root and elevate floating header/footer siblings above sv.
+            // Unclip ancestors up to root (preserving bottom-padding clipping for footers)
+            // and keep header-zone sibling backgrounds transparent WITHOUT lifting arbitrary
+            // siblings like the Emoji Kitchen strip above headerArea.
             View cur = sv;
             for (int depth = 0; depth < 18 && cur != null && cur != root; depth++) {
                 android.view.ViewParent parentObj = cur.getParent();
@@ -1726,7 +1729,14 @@ public final class ColorOs17KeyboardRuntime {
                         boolean inFooterZone = botMarginOverlap > 0 && sibTop >= safeContentBot - 4;
                         if (inHeaderZone || inFooterZone) {
                             clearNonGlassContainerTree(sib, state, 2);
-                            liftFloatingView(sib, floatZ, state);
+                            Object rawSibTag = sib.getTag();
+                            if (sib == headerArea
+                                    || (rawSibTag instanceof String st
+                                    && (st.contains(".keyboard-header-area")
+                                    || st.contains(".navbar.for-expression")))) {
+                                clearHeaderScrimViews(sib, state);
+                                liftFloatingView(sib, floatZ, state);
+                            }
                         }
                     }
                 }
@@ -1949,7 +1959,11 @@ public final class ColorOs17KeyboardRuntime {
             state.unclippedAncestors.put(vg, new ClipSaved(vg.getClipChildren(), vg.getClipToPadding()));
         }
         if (vg.getClipChildren()) vg.setClipChildren(false);
-        if (vg.getClipToPadding()) vg.setClipToPadding(false);
+        // Preserve clipToPadding when an ancestor uses paddingBottom (e.g. res/5mh.xml's 52dp)
+        // to keep scrolling lists above the expression footer bar.
+        if (vg.getClipToPadding() && vg.getPaddingBottom() == 0) {
+            vg.setClipToPadding(false);
+        }
     }
 
     private static void liftFloatingView(View v, float targetZ, SessionState state) {
@@ -1964,6 +1978,32 @@ public final class ColorOs17KeyboardRuntime {
 
     private static int clampInt(int value, int min, int max) {
         return Math.max(min, Math.min(max, value));
+    }
+
+    private static void clearHeaderScrimViews(View headerRoot, SessionState state) {
+        if (!(headerRoot instanceof ViewGroup vg)) return;
+        int minW = Math.round(headerRoot.getWidth() * 0.7f);
+        int minH = Math.round(headerRoot.getHeight() * 0.6f);
+        if (minW <= 0 || minH <= 0) return;
+        clearHeaderScrimRecursive(vg, minW, minH, state, 3);
+    }
+
+    private static void clearHeaderScrimRecursive(
+            ViewGroup vg, int minW, int minH, SessionState state, int maxDepth) {
+        for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+            View ch = vg.getChildAt(i);
+            if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
+            if (ch instanceof ViewGroup sub) {
+                clearNonGlassContainerBackground(sub, state);
+                if (maxDepth > 0) {
+                    clearHeaderScrimRecursive(sub, minW, minH, state, maxDepth - 1);
+                }
+            } else if (!(ch instanceof ImageView) && !(ch instanceof TextView)
+                    && !ch.isClickable()
+                    && ch.getWidth() >= minW && ch.getHeight() >= minH) {
+                clearNonGlassBackground(ch, state);
+            }
+        }
     }
 
     private static void clearNonGlassContainerTree(View v, SessionState state, int maxDepth) {
