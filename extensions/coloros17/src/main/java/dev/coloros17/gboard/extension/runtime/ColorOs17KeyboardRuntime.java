@@ -77,10 +77,6 @@ public final class ColorOs17KeyboardRuntime {
     private static final WeakHashMap<View, ViewTreeObserver.OnGlobalLayoutListener> PANEL_HOOKS = new WeakHashMap<>();
     private static WeakReference<SessionState> activeSessionRef;
     private static volatile WeakReference<Object> modeManagerRef;
-    private static volatile Class<?> cachedCardViewClass;
-    private static volatile java.lang.reflect.Method cardSetBgMethod;
-    private static volatile java.lang.reflect.Method cardSetElevMethod;
-    private static volatile java.lang.reflect.Method cardGetBgColorMethod;
 
     private ColorOs17KeyboardRuntime() {
     }
@@ -941,14 +937,16 @@ public final class ColorOs17KeyboardRuntime {
 
         View root = findKeyboardRoot(inputView);
         if (root == null || root.getWidth() <= 0 || root.getHeight() <= 0) {
-            if (state.wasApplied) {
+            if (state.wasApplied && ++state.missingRootFrames >= 6) {
                 state.blurController.clearAll();
                 restoreFloatingScrollRows(state);
                 state.keyboardRoot = null;
                 state.wasApplied = false;
+                state.missingRootFrames = 0;
             }
             return false;
         }
+        state.missingRootFrames = 0;
         boolean isDocked = DOCKED_ROOT_TAG.equals(root.getTag());
         float density = fastDensity;
 
@@ -1015,9 +1013,24 @@ public final class ColorOs17KeyboardRuntime {
             state.scrollablePanels.add(new WeakReference<>((ViewGroup) view));
         }
         Object rawTag = view.getTag();
-        if (rawTag instanceof String tag && hasToken(tag, ".side-frame-button")) {
-            state.targets.add(new TaggedTarget(view, tag, KIND_CIRCLE_PILL));
-            return;
+        if (rawTag instanceof String tag) {
+            if (hasToken(tag, ".side-frame-button")) {
+                state.targets.add(new TaggedTarget(view, tag, KIND_CIRCLE_PILL));
+                return;
+            }
+            if (hasToken(tag, ".expression-search-container")) {
+                state.targets.add(new TaggedTarget(view, tag, KIND_SEARCH_CARD));
+                return;
+            }
+            if (hasToken(tag, ".search-candidate-divider")) {
+                state.targets.add(new TaggedTarget(view, tag, KIND_SOFTEN_DIVIDER));
+                return;
+            }
+            if (hasToken(tag, ".expression-search-result-box")
+                    || hasToken(tag, ".expression-search-result-box-tablet")
+                    || hasToken(tag, ".expression-search-box")) {
+                state.targets.add(new TaggedTarget(view, tag, KIND_CHIP));
+            }
         }
         String clsName = view.getClass().getName();
         if (clsName.endsWith(".AccessPointsPanelV2")
@@ -1272,6 +1285,7 @@ public final class ColorOs17KeyboardRuntime {
                 || hasToken(tag, ".keyboard-clipboard-item")
                 || tag.equals(".expression-search-box")
                 || tag.startsWith(".expression-search-box.")
+                || hasToken(tag, ".expression-search-result-box")
                 || hasToken(tag, ".expression-search-result-box-tablet")
                 || tag.startsWith(".translate.language.bg")
                 || tag.startsWith(".translate.language.panel.bg")
@@ -1495,15 +1509,21 @@ public final class ColorOs17KeyboardRuntime {
                     if (t.tag.startsWith(".expression-search-box") && hasSearchCardAncestor(v)) {
                         makeInnerSurfaceTransparent(v, state);
                         clearBackgroundTint(v, state);
+                        clearRedundantForeground(v, state);
                         styleSearchCardDescendants(v, keyTypeface, palette.primaryText, palette.secondaryText, state);
                         break;
+                    }
+                    boolean isSearchResultBox = hasToken(t.tag, ".expression-search-result-box")
+                            || hasToken(t.tag, ".expression-search-result-box-tablet");
+                    if (isSearchResultBox) {
+                        clearRedundantForeground(v, state);
+                        clearElevationAndShadow(v, state);
                     }
                     boolean isTextEdit = t.tag.startsWith(".keyboard-textediting-")
                             || t.tag.startsWith(".background.text-editing-");
                     boolean isTextEditFn = t.tag.startsWith(".keyboard-textediting-function-btn-bg")
                             || t.tag.startsWith(".background.text-editing-selected-key");
-                    float chipRadius = (t.tag.startsWith(".translate.language.")
-                            || t.tag.startsWith(".expression-search-result-box-tablet"))
+                    float chipRadius = (t.tag.startsWith(".translate.language.") || isSearchResultBox)
                             ? 999f
                             : (isTextEdit ? keyRadiusPx : Math.max(keyRadiusPx, 16f * density));
                     int chipFill = isTextEdit
@@ -1844,6 +1864,7 @@ public final class ColorOs17KeyboardRuntime {
             int footerOverlapPx = 0;
             if (footerBar != null) {
                 clearNonGlassContainerTree(footerBar, state, 3);
+                clearElevationAndShadow(footerBar, state);
                 liftFloatingView(footerBar, floatZ, state);
                 liftBranchAbove(footerBar, marginTarget, root, floatZ, state);
                 if (footerBar.getHeight() > 0
@@ -3705,7 +3726,7 @@ public final class ColorOs17KeyboardRuntime {
             if (isBackgroundOrBorderImageView(img, view == keyBgView, tag, isSpaceBar)) {
                 return;
             }
-            if (isPhotoContent(img, tag, keyBgView)) {
+            if (!isKnownMonochromeIconTag(tag) && isPhotoContent(img, tag, keyBgView)) {
                 clearIconTint(img, state);
                 return;
             }
@@ -3944,6 +3965,38 @@ public final class ColorOs17KeyboardRuntime {
         return false;
     }
 
+    private static boolean isKnownMonochromeIconTag(String tag) {
+        if (tag == null || tag.isEmpty()) return false;
+        return tag.contains(".icon.for-access-point-icon.entry")
+                || tag.contains(".icon.for-header-icon.for-mic")
+                || tag.contains(".for-capslock-key")
+                || tag.contains(".for-shift-key")
+                || tag.contains(".icon.for-function-key")
+                || tag.contains(".expression-search-entry-icon")
+                || tag.contains(".expression-search-result-icon")
+                || tag.contains(".expression-query-candidate-icon")
+                || tag.contains(".expression-query-autofill-icon");
+    }
+
+    private static boolean isToolboxEntryIcon(ImageView img, String tag) {
+        if (tag.contains(".icon.for-access-point-icon.entry")) {
+            return true;
+        }
+        if (tag.contains(".icon.for-access-point-icon") && img.getParent() instanceof View parent) {
+            Object pt = parent.getTag();
+            if (pt instanceof String ps && ps.contains(".access-point-entry-menu-icon")) {
+                return true;
+            }
+            if (parent.getParent() instanceof View gp) {
+                Object gpt = gp.getTag();
+                if (gpt instanceof String gps && gps.contains(".access-point-entry-menu-icon")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /**
      * Replaces Gboard's stock Material Toolbox, Mic, Emoji, 3-state Shift/CapsLock, Backspace,
      * and optional Gradient Writing Tools icons with pixel-calibrated ColorOS 17 vector drawables.
@@ -3966,7 +4019,7 @@ public final class ColorOs17KeyboardRuntime {
             sizeDp = 23f;
         } else if (!oppoIconsEnabled) {
             return false;
-        } else if (tag.contains(".icon.for-access-point-icon.entry")) {
+        } else if (isToolboxEntryIcon(img, tag)) {
             // Top-left toolbox briefcase icon
             iconType = CouiVectorIcons.ICON_TOOLBOX;
             sizeDp = 22.5f;
@@ -4225,32 +4278,10 @@ public final class ColorOs17KeyboardRuntime {
     }
 
     private static void clearCardViewChrome(View card, SessionState state) {
-        try {
-            Class<?> cls = card.getClass();
-            if (cachedCardViewClass != cls) {
-                cachedCardViewClass = cls;
-                cardGetBgColorMethod = cls.getMethod("getCardBackgroundColor");
-                cardSetBgMethod = cls.getMethod("setCardBackgroundColor", int.class);
-                cardSetElevMethod = cls.getMethod("setCardElevation", float.class);
-            }
-            if (!state.originalCardBgColors.containsKey(card) && cardGetBgColorMethod != null) {
-                Object csl = cardGetBgColorMethod.invoke(card);
-                if (csl instanceof ColorStateList list) {
-                    state.originalCardBgColors.put(card, list);
-                }
-            }
-            if (cardSetBgMethod != null) {
-                cardSetBgMethod.invoke(card, Color.TRANSPARENT);
-            }
-            if (!state.originalElevations.containsKey(card)) {
-                state.originalElevations.put(card, card.getElevation());
-            }
-            if (cardSetElevMethod != null) {
-                cardSetElevMethod.invoke(card, 0f);
-            }
-        } catch (Throwable ignored) {
-            clearNonGlassBackground(card, state);
-        }
+        // CardView's setCardBackgroundColor/setCardElevation are R8-obfuscated in release Gboard
+        // (renamed to a/c/d/e), so use public View SDK methods to clear opaque background & shadow.
+        clearNonGlassBackground(card, state);
+        clearElevationAndShadow(card, state);
     }
 
     private static boolean hasSearchCardAncestor(View view) {
@@ -4286,6 +4317,7 @@ public final class ColorOs17KeyboardRuntime {
         if (hasToken(tag, ".expression-search-box")) {
             makeInnerSurfaceTransparent(view, state);
             clearBackgroundTint(view, state);
+            clearRedundantForeground(view, state);
         }
         if (view instanceof TextView tv) {
             if (keyTypeface != null) {
@@ -4395,12 +4427,19 @@ public final class ColorOs17KeyboardRuntime {
             if (!state.originalTextColors.containsKey(tv)) {
                 state.originalTextColors.put(tv, tv.getTextColors());
             }
-            tv.setTextColor(primaryColor);
+            if (hasToken(tag, ".expression-search-entry-hint")) {
+                tv.setTextColor(secondaryColor);
+            } else {
+                tv.setTextColor(primaryColor);
+                if (tag.contains(".expression-search-query")) {
+                    tv.setHintTextColor(secondaryColor);
+                }
+            }
             if (tag.contains(".for-candidate-key") || tag.contains("suggestion")) {
                 state.candidateCanary = new WeakReference<>(tv);
             }
         } else if (view instanceof ImageView img) {
-            if (isPhotoContent(img, tag, null)) {
+            if (!isKnownMonochromeIconTag(tag) && isPhotoContent(img, tag, null)) {
                 clearIconTint(img, state);
                 return;
             }
@@ -4418,6 +4457,14 @@ public final class ColorOs17KeyboardRuntime {
                         Color.red(primaryColor), Color.green(primaryColor), Color.blue(primaryColor));
                 img.setImageTintList(ColorStateList.valueOf(divColor));
                 img.setColorFilter(divColor, PorterDuff.Mode.SRC_IN);
+            } else if (hasToken(tag, ".expression-search-result-icon")
+                    || hasToken(tag, ".expression-search-entry-icon")
+                    || hasToken(tag, ".expression-query-candidate-icon")) {
+                if (!state.originalImageTints.containsKey(img)) {
+                    state.originalImageTints.put(img, img.getImageTintList());
+                }
+                img.setImageTintList(ColorStateList.valueOf(secondaryColor));
+                img.setColorFilter(secondaryColor, PorterDuff.Mode.SRC_IN);
             } else if (!isBackgroundOrBorderImageView(img, false, tag, false)) {
                 if (!state.originalImageTints.containsKey(img)) {
                     state.originalImageTints.put(img, img.getImageTintList());
@@ -4657,19 +4704,6 @@ public final class ColorOs17KeyboardRuntime {
         }
         state.originalBackgroundTints.clear();
 
-        if (!state.originalCardBgColors.isEmpty() && cardSetBgMethod != null) {
-            for (Map.Entry<View, ColorStateList> e : state.originalCardBgColors.entrySet()) {
-                try {
-                    ColorStateList csl = e.getValue();
-                    if (csl != null) {
-                        cardSetBgMethod.invoke(e.getKey(), csl.getDefaultColor());
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-            state.originalCardBgColors.clear();
-        }
-
         for (Map.Entry<View, Float> e : state.originalElevations.entrySet()) {
             try {
                 e.getKey().setElevation(e.getValue());
@@ -4830,7 +4864,6 @@ public final class ColorOs17KeyboardRuntime {
         final Map<View, Rect> originalPaddings = new IdentityHashMap<>();
         final Map<View, Float> originalAlphas = new IdentityHashMap<>();
         final Map<View, ColorStateList> originalBackgroundTints = new IdentityHashMap<>();
-        final Map<View, ColorStateList> originalCardBgColors = new IdentityHashMap<>();
         final Map<View, Float> originalElevations = new IdentityHashMap<>();
         final Map<View, Float> originalTranslationZs = new IdentityHashMap<>();
         final Map<View, StateListAnimator> originalStateListAnimators = new IdentityHashMap<>();
@@ -4892,6 +4925,7 @@ public final class ColorOs17KeyboardRuntime {
         boolean wasApplied;
         boolean appliedLettersUppercase;
         int preDrawSkipCount;
+        int missingRootFrames;
         long lastMissingCanaryScanMs;
         Runnable hideCleanup;
 

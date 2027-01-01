@@ -178,6 +178,9 @@ public final class ColorOs17BlurController {
                 && isCrossWindowBlurSupported(keyboardRoot.getContext())
                 && BLUR_FAILURES.get() < MAX_BLUR_FAILURES;
 
+        if (isDocked && (blurRoot != keyboardRoot || (window != null && styledWindow != window))) {
+            navBlurFailCount = 0;
+        }
         float bottomRadius = isDocked ? 0f : topRadius;
         if (!externalBlur) {
             boolean wantNav = isDocked && cfg.seamlessNavBar;
@@ -216,11 +219,12 @@ public final class ColorOs17BlurController {
                     clearNavigationStrip();
                     navStripJoined = false;
                 }
+                // Always keep the window's navigationBarColor transparent whenever navStripView is attached
+                // so Android 14 never double-stacks navBarColor on top of navTintDrawable into an opaque black bar.
                 boolean stripOwnsGlass = rootCoversNav
                         || (navStripJoined
                         && navStripView != null
-                        && navStripView.isAttachedToWindow()
-                        && (navRawBlurDrawable != null || !wantBlur));
+                        && navStripView.isAttachedToWindow());
                 if (window != null) {
                     applyWindowNavBarStyle(
                             window,
