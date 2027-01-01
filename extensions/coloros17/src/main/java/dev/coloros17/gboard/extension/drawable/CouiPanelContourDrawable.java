@@ -19,6 +19,7 @@ public final class CouiPanelContourDrawable extends Drawable {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
     private float topRadiusPx;
+    private float bottomRadiusPx;
     private float lineAlpha;
     private float innerGlowAlpha;
     private boolean dark;
@@ -34,7 +35,18 @@ public final class CouiPanelContourDrawable extends Drawable {
             float innerGlowAlpha,
             boolean dark,
             boolean enabled) {
+        updateStyle(topRadiusPx, 0f, lineAlpha, innerGlowAlpha, dark, enabled);
+    }
+
+    public void updateStyle(
+            float topRadiusPx,
+            float bottomRadiusPx,
+            float lineAlpha,
+            float innerGlowAlpha,
+            boolean dark,
+            boolean enabled) {
         if (Math.abs(this.topRadiusPx - topRadiusPx) < 0.25f
+                && Math.abs(this.bottomRadiusPx - bottomRadiusPx) < 0.25f
                 && Math.abs(this.lineAlpha - lineAlpha) < 0.005f
                 && Math.abs(this.innerGlowAlpha - innerGlowAlpha) < 0.005f
                 && this.dark == dark
@@ -42,6 +54,7 @@ public final class CouiPanelContourDrawable extends Drawable {
             return;
         }
         this.topRadiusPx = topRadiusPx;
+        this.bottomRadiusPx = bottomRadiusPx;
         this.lineAlpha = lineAlpha;
         this.innerGlowAlpha = innerGlowAlpha;
         this.dark = dark;
@@ -59,17 +72,23 @@ public final class CouiPanelContourDrawable extends Drawable {
         int totalH = b.height();
         if (w <= 4 || totalH <= 4) return;
 
-        // Only rasterize the top strip where top rounded corners and inward top glow live.
-        // Generous strip height ensures the top glow fades cleanly to 0.000 well before the bottom!
-        int stripH = Math.min(totalH, Math.max(Math.round(topRadiusPx * 2.2f), Math.round(density * 60f)));
-
         int saved = canvas.save();
         canvas.translate(b.left, b.top);
         try {
-            CouiContourShaderEngine.drawHardwareOrCached(
-                    canvas, paint, w, stripH, topRadiusPx, 0f, density,
-                    CouiContourShaderEngine.STYLE_PANEL_TOP,
-                    Color.TRANSPARENT, lineAlpha, innerGlowAlpha, dark, 0);
+            if (bottomRadiusPx > 0.5f) {
+                // Floating keyboard: render luminous contour rim around all 4 rounded corners.
+                CouiContourShaderEngine.drawHardwareOrCached(
+                        canvas, paint, w, totalH, topRadiusPx, bottomRadiusPx, density,
+                        CouiContourShaderEngine.STYLE_KEY,
+                        Color.TRANSPARENT, lineAlpha, innerGlowAlpha * 0.75f, dark, 0);
+            } else {
+                // Docked keyboard: only rasterize the top strip where top rounded corners and inward top glow live.
+                int stripH = Math.min(totalH, Math.max(Math.round(topRadiusPx * 2.2f), Math.round(density * 60f)));
+                CouiContourShaderEngine.drawHardwareOrCached(
+                        canvas, paint, w, stripH, topRadiusPx, 0f, density,
+                        CouiContourShaderEngine.STYLE_PANEL_TOP,
+                        Color.TRANSPARENT, lineAlpha, innerGlowAlpha, dark, 0);
+            }
         } catch (Throwable ignored) {
             // Never escape overlay draw
         } finally {

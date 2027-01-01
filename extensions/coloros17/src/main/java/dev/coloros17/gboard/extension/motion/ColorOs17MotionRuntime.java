@@ -4,6 +4,7 @@ import android.content.Context;
 import android.view.MotionEvent;
 import android.view.View;
 
+import dev.coloros17.gboard.extension.runtime.ColorOs17KeyboardRuntime;
 import dev.coloros17.gboard.extension.theme.ColorOs17Prefs;
 
 /**
@@ -11,9 +12,22 @@ import dev.coloros17.gboard.extension.theme.ColorOs17Prefs;
  * - SoftKeyView.setPressed(boolean)
  * - SoftKeyView.drawableHotspotChanged(float, float)
  * - InputView.dispatchTouchEvent(MotionEvent) (live screen touch tracking + stuck-key safety release)
+ * - KeyboardHolder.dispatchTouchEvent(MotionEvent) (floating keyboard mode outside InputView)
  */
 public final class ColorOs17MotionRuntime {
     private ColorOs17MotionRuntime() {
+    }
+
+    public static boolean onFloatingHostTouchEvent(View holderView, MotionEvent event) {
+        try {
+            if (holderView == null || event == null || ColorOs17KeyboardRuntime.isInsideInputView(holderView)) {
+                return false;
+            }
+            View hostRoot = ColorOs17KeyboardRuntime.resolveFloatingHostRoot(holderView);
+            return onInputViewTouchEvent(hostRoot != null ? hostRoot : holderView, event);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     public static boolean onInputViewTouchEvent(View inputView, MotionEvent event) {

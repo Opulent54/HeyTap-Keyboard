@@ -37,6 +37,8 @@ private const val MATERIAL_RECT_POPUP_VIEW_CLASS =
     "Lcom/google/android/libraries/inputmethod/popup/MaterialRectangularPopupView;"
 private const val ACCESS_POINTS_PANEL_CLASS =
     "Lcom/google/android/libraries/inputmethod/accesspoint/widget/AccessPointsPanelV2;"
+private const val KEYBOARD_HOLDER_CLASS =
+    "Lcom/google/android/libraries/inputmethod/widgets/KeyboardHolder;"
 
 private const val KEYBOARD_RUNTIME =
     "Ldev/coloros17/gboard/extension/runtime/ColorOs17KeyboardRuntime;"
@@ -180,7 +182,51 @@ val colorOs17UiPatch = patch(
             hookBeforeSuper = false,
         )
 
-        // 5. Optional direct LAUNCH_JETSON_IME (-10217) bridge so hold-spacebar triggers Rambler
+        // 5. KeyboardHolder hooks (floating keyboard hosted via PopupKeyboardViewHolderProviderWrapper
+        // outside InputView; docked KeyboardHolder instances are ignored at runtime via isInsideInputView).
+        mutableClassDefByOrNull(KEYBOARD_HOLDER_CLASS)?.let { keyboardHolder ->
+            hookOrAddOverride(
+                targetClass = keyboardHolder,
+                methodName = "onAttachedToWindow",
+                parameterTypes = emptyList(),
+                accessFlags = AccessFlags.PROTECTED.value,
+                registerCount = 1,
+                superCall = { superType -> "invoke-super {p0}, $superType->onAttachedToWindow()V" },
+                hookInvocation = "invoke-static {p0}, $KEYBOARD_RUNTIME->onFloatingHostAttached(Landroid/view/View;)V",
+                hookBeforeSuper = false,
+            )
+            hookOrAddOverride(
+                targetClass = keyboardHolder,
+                methodName = "onDetachedFromWindow",
+                parameterTypes = emptyList(),
+                accessFlags = AccessFlags.PROTECTED.value,
+                registerCount = 1,
+                superCall = { superType -> "invoke-super {p0}, $superType->onDetachedFromWindow()V" },
+                hookInvocation = "invoke-static {p0}, $KEYBOARD_RUNTIME->onFloatingHostDetached(Landroid/view/View;)V",
+                hookBeforeSuper = true,
+            )
+            hookOrAddOverride(
+                targetClass = keyboardHolder,
+                methodName = "onWindowVisibilityChanged",
+                parameterTypes = listOf("I"),
+                accessFlags = AccessFlags.PROTECTED.value,
+                registerCount = 2,
+                superCall = { superType -> "invoke-super {p0, p1}, $superType->onWindowVisibilityChanged(I)V" },
+                hookInvocation = "invoke-static {p0, p1}, $KEYBOARD_RUNTIME->onFloatingHostWindowVisibilityChanged(Landroid/view/View;I)V",
+                hookBeforeSuper = false,
+            )
+            hookOrAddBooleanOverride(
+                targetClass = keyboardHolder,
+                methodName = "dispatchTouchEvent",
+                parameterTypes = listOf("Landroid/view/MotionEvent;"),
+                accessFlags = AccessFlags.PUBLIC.value,
+                registerCount = 3,
+                superCall = { superType -> "invoke-super {p0, p1}, $superType->dispatchTouchEvent(Landroid/view/MotionEvent;)Z" },
+                hookInvocation = "invoke-static {p0, p1}, $MOTION_RUNTIME->onFloatingHostTouchEvent(Landroid/view/View;Landroid/view/MotionEvent;)Z",
+            )
+        }
+
+        // 6. Optional direct LAUNCH_JETSON_IME (-10217) bridge so hold-spacebar triggers Rambler
         // even when the mic button has been removed from the toolbar. Never fail patching if a
         // future Gboard version changes these internal markers.
         try {

@@ -70,13 +70,85 @@ public final class ColorOs17KeyboardRuntime {
     private static final int KIND_MENU_PILL = 1024;
     private static final int KIND_SELECTABLE_CIRCLE = 2048;
     private static final int KIND_EXPRESSION_TAB = 4096;
+    private static final int KIND_SEARCH_CARD = 8192;
+    private static final int KIND_SOFTEN_DIVIDER = 16384;
 
     private static final WeakHashMap<View, SessionState> SESSIONS = new WeakHashMap<>();
     private static final WeakHashMap<View, ViewTreeObserver.OnGlobalLayoutListener> PANEL_HOOKS = new WeakHashMap<>();
     private static WeakReference<SessionState> activeSessionRef;
     private static volatile WeakReference<Object> modeManagerRef;
+    private static volatile Class<?> cachedCardViewClass;
+    private static volatile java.lang.reflect.Method cardSetBgMethod;
+    private static volatile java.lang.reflect.Method cardSetElevMethod;
+    private static volatile java.lang.reflect.Method cardGetBgColorMethod;
 
     private ColorOs17KeyboardRuntime() {
+    }
+
+    /**
+     * Returns {@code true} if {@code view} is hosted inside Gboard's docked {@code InputView}.
+     */
+    public static boolean isInsideInputView(View view) {
+        if (view == null) return false;
+        android.view.ViewParent p = view.getParent();
+        for (int depth = 0; depth < 24 && p != null; depth++) {
+            if (p.getClass().getName().endsWith(".InputView")) {
+                return true;
+            }
+            p = p.getParent();
+        }
+        return false;
+    }
+
+    /**
+     * Resolves the floating keyboard's {@code .keyboard-base-area} FrameLayout ancestor from a
+     * {@code KeyboardHolder} hosted outside {@code InputView}.
+     */
+    public static View resolveFloatingHostRoot(View holder) {
+        if (holder == null) return null;
+        View cur = holder;
+        for (int depth = 0; depth < 8 && cur != null; depth++) {
+            Object tag = cur.getTag();
+            if (tag instanceof String s && (FLOATING_ROOT_TAG.equals(s) || DOCKED_ROOT_TAG.equals(s))) {
+                return cur;
+            }
+            if (cur.getParent() instanceof View pv) {
+                cur = pv;
+            } else {
+                break;
+            }
+        }
+        return holder.getParent() instanceof View pv ? pv : holder;
+    }
+
+    public static void onFloatingHostAttached(View holder) {
+        try {
+            if (holder == null || isInsideInputView(holder)) return;
+            View hostRoot = resolveFloatingHostRoot(holder);
+            if (hostRoot == null) return;
+            onInputViewAttached(hostRoot);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void onFloatingHostDetached(View holder) {
+        try {
+            if (holder == null || isInsideInputView(holder)) return;
+            View hostRoot = resolveFloatingHostRoot(holder);
+            if (hostRoot == null) return;
+            onInputViewDetached(hostRoot);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void onFloatingHostWindowVisibilityChanged(View holder, int visibility) {
+        try {
+            if (holder == null || isInsideInputView(holder)) return;
+            View hostRoot = resolveFloatingHostRoot(holder);
+            if (hostRoot == null) return;
+            onInputViewWindowVisibilityChanged(hostRoot, visibility);
+        } catch (Throwable ignored) {
+        }
     }
 
     public static void onAccessPointsPanelAttached(View panelView) {
@@ -869,10 +941,25 @@ public final class ColorOs17KeyboardRuntime {
 
         View root = findKeyboardRoot(inputView);
         if (root == null || root.getWidth() <= 0 || root.getHeight() <= 0) {
+            if (state.wasApplied) {
+                state.blurController.clearAll();
+                restoreFloatingScrollRows(state);
+                state.keyboardRoot = null;
+                state.wasApplied = false;
+            }
             return false;
         }
         boolean isDocked = DOCKED_ROOT_TAG.equals(root.getTag());
         float density = fastDensity;
+
+        if (!isDocked) {
+            // Remove Gboard's stock 1dp floating border foreground (res/Mns.xml) so our
+            // 4-corner CouiPanelContourDrawable renders cleanly without a double outline.
+            clearRedundantForeground(root, state);
+            if (state.extendedRootBottomPx > 0) {
+                restoreFloatingScrollRows(state);
+            }
+        }
 
         if (state.appliedDark != palette.dark || state.appliedConfigVersion != cfg.version) {
             CouiContourShaderEngine.clearCache();
@@ -994,7 +1081,8 @@ public final class ColorOs17KeyboardRuntime {
             }
             int kind = classifyTag(tag, view == keyboardRoot);
             if (kind != 0) {
-                if (kind == KIND_HIDE_DECOR || kind == KIND_SOFTEN_VOICE_RING) {
+                if (kind == KIND_HIDE_DECOR || kind == KIND_SOFTEN_VOICE_RING
+                        || kind == KIND_SOFTEN_DIVIDER || kind == KIND_SEARCH_CARD) {
                     state.targets.add(new TaggedTarget(view, tag, kind));
                     return;
                 }
@@ -1077,6 +1165,11 @@ public final class ColorOs17KeyboardRuntime {
         if (tag == null || tag.isEmpty()) return 0;
         if (hasToken(tag, ".for-candidate-key")) return 0;
 
+        // Soften harsh 1dp search card divider into a subtle translucent hairline.
+        if (hasToken(tag, ".search-candidate-divider")) {
+            return KIND_SOFTEN_DIVIDER;
+        }
+
         // Hide stock horizontal header/body dividers & opaque mic-protection discs.
         if (tag.contains(".divider.horizontal")
                 || tag.equals(".background-icon.for-mic-protection")
@@ -1099,6 +1192,11 @@ public final class ColorOs17KeyboardRuntime {
                 return KIND_ACTION_FG;
             }
             return KIND_ACTION_KEY;
+        }
+
+        // Search card containers (Emoji / Tenor GIF / Stickers search CardView + container).
+        if (hasToken(tag, ".expression-search-container")) {
+            return KIND_SEARCH_CARD;
         }
 
         // Inner surfaces (header/body/candidates/expression footer) stay transparent over backdrop blur.
@@ -1174,6 +1272,7 @@ public final class ColorOs17KeyboardRuntime {
                 || hasToken(tag, ".keyboard-clipboard-item")
                 || tag.equals(".expression-search-box")
                 || tag.startsWith(".expression-search-box.")
+                || hasToken(tag, ".expression-search-result-box-tablet")
                 || tag.startsWith(".translate.language.bg")
                 || tag.startsWith(".translate.language.panel.bg")
                 || tag.equals(".keyboard-textediting-btn-bg")
@@ -1268,6 +1367,8 @@ public final class ColorOs17KeyboardRuntime {
         int iconColor = palette.primaryText;
         Map<View, Boolean> claimedPillHosts = new IdentityHashMap<>();
 
+        boolean isDockedRoot = DOCKED_ROOT_TAG.equals(root.getTag());
+
         // 4. Style all targets
         for (int i = 0, n = state.targets.size(); i < n; i++) {
             TaggedTarget t = state.targets.get(i);
@@ -1289,6 +1390,20 @@ public final class ColorOs17KeyboardRuntime {
                         }
                         v.setAlpha(0f);
                     }
+                    break;
+
+                case KIND_SOFTEN_DIVIDER:
+                    if (v.getAlpha() > 0.16f) {
+                        if (!state.originalAlphas.containsKey(v)) {
+                            state.originalAlphas.put(v, v.getAlpha());
+                        }
+                        v.setAlpha(0.14f);
+                    }
+                    break;
+
+                case KIND_SEARCH_CARD:
+                    applySearchCard(v, keyRadiusPx, keyLine, keyGlow, cfg, palette,
+                            keyTypeface, density, state);
                     break;
 
                 case KIND_SOFTEN_VOICE_RING:
@@ -1377,11 +1492,18 @@ public final class ColorOs17KeyboardRuntime {
                 }
 
                 case KIND_CHIP: {
+                    if (t.tag.startsWith(".expression-search-box") && hasSearchCardAncestor(v)) {
+                        makeInnerSurfaceTransparent(v, state);
+                        clearBackgroundTint(v, state);
+                        styleSearchCardDescendants(v, keyTypeface, palette.primaryText, palette.secondaryText, state);
+                        break;
+                    }
                     boolean isTextEdit = t.tag.startsWith(".keyboard-textediting-")
                             || t.tag.startsWith(".background.text-editing-");
                     boolean isTextEditFn = t.tag.startsWith(".keyboard-textediting-function-btn-bg")
                             || t.tag.startsWith(".background.text-editing-selected-key");
-                    float chipRadius = (t.tag.startsWith(".translate.language."))
+                    float chipRadius = (t.tag.startsWith(".translate.language.")
+                            || t.tag.startsWith(".expression-search-result-box-tablet"))
                             ? 999f
                             : (isTextEdit ? keyRadiusPx : Math.max(keyRadiusPx, 16f * density));
                     int chipFill = isTextEdit
@@ -1457,20 +1579,25 @@ public final class ColorOs17KeyboardRuntime {
                     break;
             }
         }
+        if (!isDockedRoot && root instanceof ViewGroup rootGroup) {
+            styleFloatingDragChrome(rootGroup, palette, state);
+        }
         if (!cfg.enabled || !cfg.spacebarWaveformEnabled) {
             SpacebarRamblerController.get().reset();
         }
         boolean hasVisibleSpacebar = hasVisibleKind(state, KIND_SPACE_KEY);
-        if (state.lastTrackedInputW != state.observedInputView.getWidth()) {
-            state.lastTrackedInputW = state.observedInputView.getWidth();
-            state.qwertyRootHeight = 0;
-            state.savedNavGapPx = 0;
+        if (isDockedRoot) {
+            if (state.lastTrackedInputW != state.observedInputView.getWidth()) {
+                state.lastTrackedInputW = state.observedInputView.getWidth();
+                state.qwertyRootHeight = 0;
+                state.savedNavGapPx = 0;
+            }
+            if (hasVisibleSpacebar && state.extendedRootBottomPx == 0
+                    && root.getHeight() > Math.round(180f * density)) {
+                state.qwertyRootHeight = root.getHeight();
+            }
         }
-        if (hasVisibleSpacebar && state.extendedRootBottomPx == 0
-                && root.getHeight() > Math.round(180f * density)) {
-            state.qwertyRootHeight = root.getHeight();
-        }
-        boolean isFullScrollPanel = cfg.enabled && !hasVisibleSpacebar && !state.scrollablePanels.isEmpty();
+        boolean isFullScrollPanel = isDockedRoot && cfg.enabled && !hasVisibleSpacebar && !state.scrollablePanels.isEmpty();
         state.scrollEdgeBlur.detachMissingOrDetached();
         if (isFullScrollPanel) {
             boolean enableScrollBlur = cfg.effectiveBlur(root.getContext());
@@ -1668,6 +1795,8 @@ public final class ColorOs17KeyboardRuntime {
                     state.lastKitchenAlpha = -1f;
                 }
                 state.activeKitchenBarRef = new WeakReference<>(kitchen.view);
+                state.activeKitchenSvRef = new WeakReference<>(sv);
+                state.activeKitchenIsAppBar = kitchen.isAppBarLayout;
                 state.activeKitchenHeaderRef = headerArea != null ? new WeakReference<>(headerArea) : null;
                 state.activeKitchenFallbackTop = headerBot;
                 updateKitchenClipBounds(state);
@@ -1811,8 +1940,10 @@ public final class ColorOs17KeyboardRuntime {
             if (sv.getWidth() > 0 && sv.getHeight() > 0 && (topOverlap > 0 || botPadOverlap > 0)) {
                 int sw = sv.getWidth();
                 int sh = sv.getHeight();
-                if (saved.lastClipW != sw || saved.lastClipH != sh) {
-                    sv.setClipBounds(new Rect(0, 0, sw, sh));
+                if (saved.lastClipTop < 0 || saved.lastClipW != sw || saved.lastClipH != sh) {
+                    int initTop = Math.max(0, Math.min(sh, saved.lastClipTop));
+                    sv.setClipBounds(new Rect(0, initTop, sw, sh));
+                    saved.lastClipTop = initTop;
                     saved.lastClipW = sw;
                     saved.lastClipH = sh;
                 }
@@ -2041,6 +2172,8 @@ public final class ColorOs17KeyboardRuntime {
             }
         }
         state.activeKitchenBarRef = null;
+        state.activeKitchenSvRef = null;
+        state.activeKitchenIsAppBar = false;
         state.activeKitchenHeaderRef = null;
         state.activeKitchenFallbackTop = 0;
         state.hasActiveKitchenOrigAlpha = false;
@@ -2052,12 +2185,26 @@ public final class ColorOs17KeyboardRuntime {
     }
 
     /**
-     * Keeps each active scroll view's clipBounds synced to its live [0,0,w,h] on every pre-draw
+     * Keeps each active scroll view's clipBounds synced to its live bounds on every pre-draw
      * frame so children cannot leak past sv.bottom onto FixedHeightNavigationRow while an ancestor
-     * CoordinatorLayout is unclipped. Zero allocations when dimensions haven't changed.
+     * CoordinatorLayout is unclipped, and cannot bleed behind an expanded Emoji Kitchen AppBarLayout.
+     * Zero allocations when dimensions haven't changed.
      */
     private static void updateScrollClipBounds(SessionState state) {
         if (state.scrollRowStates.isEmpty()) return;
+        View kitchen = (state.activeKitchenIsAppBar && state.activeKitchenBarRef != null)
+                ? state.activeKitchenBarRef.get() : null;
+        View kitchenSv = (kitchen != null && state.activeKitchenSvRef != null)
+                ? state.activeKitchenSvRef.get() : null;
+        int kitchenBot = -1;
+        if (kitchen != null && kitchenSv != null
+                && kitchen.isAttachedToWindow()
+                && kitchen.getVisibility() == View.VISIBLE
+                && kitchen.getHeight() > 0) {
+            int[] kLoc = state.tmpWinLoc;
+            kitchen.getLocationInWindow(kLoc);
+            kitchenBot = kLoc[1] + kitchen.getHeight();
+        }
         for (Map.Entry<ViewGroup, ScrollRowSaved> e : state.scrollRowStates.entrySet()) {
             ViewGroup sv = e.getKey();
             ScrollRowSaved s = e.getValue();
@@ -2066,8 +2213,15 @@ public final class ColorOs17KeyboardRuntime {
             int w = sv.getWidth();
             int h = sv.getHeight();
             if (w <= 0 || h <= 0) continue;
-            if (s.lastClipW != w || s.lastClipH != h) {
-                sv.setClipBounds(new Rect(0, 0, w, h));
+            int clipTop = 0;
+            if (sv == kitchenSv && kitchenBot >= 0) {
+                int[] svLoc = state.tmpWinLoc;
+                sv.getLocationInWindow(svLoc);
+                clipTop = Math.max(0, Math.min(h, kitchenBot - svLoc[1]));
+            }
+            if (s.lastClipTop != clipTop || s.lastClipW != w || s.lastClipH != h) {
+                sv.setClipBounds(new Rect(0, clipTop, w, h));
+                s.lastClipTop = clipTop;
                 s.lastClipW = w;
                 s.lastClipH = h;
             }
@@ -2624,6 +2778,7 @@ public final class ColorOs17KeyboardRuntime {
         Object rawTag = v.getTag();
         if (rawTag instanceof String tag) {
             if (hasToken(tag, ".expression-search-box")
+                    || hasToken(tag, ".expression-search-container")
                     || hasToken(tag, ".bg-chip-item-suggestion")
                     || hasToken(tag, ".keyboard-clipboard-item")) {
                 return;
@@ -4006,6 +4161,216 @@ public final class ColorOs17KeyboardRuntime {
         return false;
     }
 
+    private static void applySearchCard(
+            View card,
+            float keyRadiusPx,
+            float keyLine,
+            float keyGlow,
+            ColorOs17Prefs.Config cfg,
+            ColorOs17Palette palette,
+            Typeface keyTypeface,
+            float density,
+            SessionState state) {
+        if (card == null || card.getVisibility() != View.VISIBLE
+                || card.getWidth() <= 0 || card.getHeight() <= 0) {
+            return;
+        }
+        View glassTarget = card;
+        if (card.getClass().getName().endsWith(".CardView")
+                && card instanceof ViewGroup cg && cg.getChildCount() > 0) {
+            clearCardViewChrome(card, state);
+            glassTarget = cg.getChildAt(0);
+        }
+        float cardRadius = Math.max(keyRadiusPx, 16f * density);
+        Drawable cur = glassTarget.getBackground();
+        CouiGlassKeyDrawable glass;
+        if (cur instanceof CouiGlassKeyDrawable existing) {
+            glass = existing;
+        } else {
+            Rect pad = new Rect();
+            boolean hasPad = cur != null && cur.getPadding(pad);
+            glass = new CouiGlassKeyDrawable(
+                    cur, CouiGlassKeyDrawable.ROLE_CHIP, density, new Rect(), pad, hasPad);
+            if (!state.replacedBackgrounds.containsKey(glassTarget)) {
+                state.replacedBackgrounds.put(glassTarget, cur);
+            }
+            glassTarget.setBackground(glass);
+        }
+        clearBackgroundTint(glassTarget, state);
+        glass.updateStyle(
+                palette.chipFill,
+                palette.modifierActivatedFill,
+                cardRadius,
+                keyLine * 0.90f,
+                keyGlow * 0.72f,
+                palette.dark,
+                palette.keyShadowColor,
+                false,
+                palette.configVersion);
+        if (card instanceof ViewGroup cg) {
+            for (int i = 0, c = cg.getChildCount(); i < c; i++) {
+                View ch = cg.getChildAt(i);
+                if (ch != glassTarget) {
+                    clearNonGlassContainerTree(ch, state, 2);
+                }
+            }
+        }
+        if (glassTarget instanceof ViewGroup gg) {
+            for (int i = 0, c = gg.getChildCount(); i < c; i++) {
+                View ch = gg.getChildAt(i);
+                clearNonGlassContainerTree(ch, state, 2);
+            }
+        }
+        styleSearchCardDescendants(card, keyTypeface, palette.primaryText, palette.secondaryText, state);
+    }
+
+    private static void clearCardViewChrome(View card, SessionState state) {
+        try {
+            Class<?> cls = card.getClass();
+            if (cachedCardViewClass != cls) {
+                cachedCardViewClass = cls;
+                cardGetBgColorMethod = cls.getMethod("getCardBackgroundColor");
+                cardSetBgMethod = cls.getMethod("setCardBackgroundColor", int.class);
+                cardSetElevMethod = cls.getMethod("setCardElevation", float.class);
+            }
+            if (!state.originalCardBgColors.containsKey(card) && cardGetBgColorMethod != null) {
+                Object csl = cardGetBgColorMethod.invoke(card);
+                if (csl instanceof ColorStateList list) {
+                    state.originalCardBgColors.put(card, list);
+                }
+            }
+            if (cardSetBgMethod != null) {
+                cardSetBgMethod.invoke(card, Color.TRANSPARENT);
+            }
+            if (!state.originalElevations.containsKey(card)) {
+                state.originalElevations.put(card, card.getElevation());
+            }
+            if (cardSetElevMethod != null) {
+                cardSetElevMethod.invoke(card, 0f);
+            }
+        } catch (Throwable ignored) {
+            clearNonGlassBackground(card, state);
+        }
+    }
+
+    private static boolean hasSearchCardAncestor(View view) {
+        android.view.ViewParent p = view != null ? view.getParent() : null;
+        for (int depth = 0; depth < 6 && p instanceof View pv; depth++) {
+            Object rawTag = pv.getTag();
+            if (rawTag instanceof String tag && hasToken(tag, ".expression-search-container")) {
+                return true;
+            }
+            p = pv.getParent();
+        }
+        return false;
+    }
+
+    private static void styleSearchCardDescendants(
+            View view,
+            Typeface keyTypeface,
+            int primaryColor,
+            int secondaryColor,
+            SessionState state) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return;
+        Object rawTag = view.getTag();
+        String tag = rawTag instanceof String s ? s : "";
+        if (hasToken(tag, ".search-candidate-divider")) {
+            if (view.getAlpha() > 0.16f) {
+                if (!state.originalAlphas.containsKey(view)) {
+                    state.originalAlphas.put(view, view.getAlpha());
+                }
+                view.setAlpha(0.14f);
+            }
+            return;
+        }
+        if (hasToken(tag, ".expression-search-box")) {
+            makeInnerSurfaceTransparent(view, state);
+            clearBackgroundTint(view, state);
+        }
+        if (view instanceof TextView tv) {
+            if (keyTypeface != null) {
+                applyKeyTypeface(tv, keyTypeface, state);
+            }
+            if (!state.originalTextColors.containsKey(tv)) {
+                state.originalTextColors.put(tv, tv.getTextColors());
+            }
+            if (hasToken(tag, ".expression-search-entry-hint")) {
+                tv.setTextColor(secondaryColor);
+            } else {
+                tv.setTextColor(primaryColor);
+                tv.setHintTextColor(secondaryColor);
+            }
+        } else if (view instanceof ImageView img) {
+            if (isPhotoContent(img, tag, null)) {
+                return;
+            }
+            if (hasToken(tag, ".expression-query-candidate-icon")
+                    || hasToken(tag, ".expression-query-autofill-icon")
+                    || hasToken(tag, ".expression-search-result-icon")
+                    || hasToken(tag, ".expression-search-entry-icon")) {
+                if (!state.originalImageTints.containsKey(img)) {
+                    state.originalImageTints.put(img, img.getImageTintList());
+                }
+                img.setImageTintList(ColorStateList.valueOf(secondaryColor));
+                img.setColorFilter(secondaryColor, PorterDuff.Mode.SRC_IN);
+            } else if (!isBackgroundOrBorderImageView(img, false, tag, false)) {
+                if (!state.originalImageTints.containsKey(img)) {
+                    state.originalImageTints.put(img, img.getImageTintList());
+                }
+                img.setImageTintList(ColorStateList.valueOf(primaryColor));
+                img.setColorFilter(primaryColor, PorterDuff.Mode.SRC_IN);
+            }
+        } else if (view instanceof ViewGroup group) {
+            for (int i = 0, c = group.getChildCount(); i < c; i++) {
+                styleSearchCardDescendants(group.getChildAt(i), keyTypeface,
+                        primaryColor, secondaryColor, state);
+            }
+        }
+    }
+
+    /**
+     * Keeps the floating keyboard's bottom drag/dismiss strip transparent and aligned with our
+     * active theme colors (res/K9G.xml @0x7f0b05bf & res/l8f.xml @0x7f0b05e7).
+     */
+    private static void styleFloatingDragChrome(
+            ViewGroup root, ColorOs17Palette palette, SessionState state) {
+        for (int i = 0, c = root.getChildCount(); i < c; i++) {
+            View child = root.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) continue;
+            if (child.getClass().getName().endsWith(".KeyboardHolder")) continue;
+            Object rawTag = child.getTag();
+            String tag = rawTag instanceof String s ? s : "";
+            if (tag.contains(".keyboard-header-area") || tag.contains(".keyboard-body-area")) continue;
+            if (child instanceof ViewGroup vg && child.getId() != View.NO_ID) {
+                int id = child.getId();
+                // Gboard floating bottom drag bar (0x7f0b05bf) / overlay resize handle (0x7f0b05e7)
+                if (id == 0x7f0b05bf || id == 0x7f0b05e7) {
+                    clearNonGlassContainerTree(vg, state, 2);
+                    tintFloatingChromeIcons(vg, palette.secondaryText, state);
+                    continue;
+                }
+                if (child instanceof android.widget.LinearLayout) {
+                    styleFloatingDragChrome(vg, palette, state);
+                }
+            }
+        }
+    }
+
+    private static void tintFloatingChromeIcons(View view, int tintColor, SessionState state) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return;
+        if (view instanceof ImageView img) {
+            if (!state.originalImageTints.containsKey(img)) {
+                state.originalImageTints.put(img, img.getImageTintList());
+            }
+            img.setImageTintList(ColorStateList.valueOf(tintColor));
+            img.setColorFilter(tintColor, PorterDuff.Mode.SRC_IN);
+        } else if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                tintFloatingChromeIcons(vg.getChildAt(i), tintColor, state);
+            }
+        }
+    }
+
     private static void styleHeaderDescendants(
             View view,
             boolean oppoIconsEnabled,
@@ -4020,7 +4385,9 @@ public final class ColorOs17KeyboardRuntime {
         if (view == null || view.getVisibility() != View.VISIBLE) return;
         Object rawTag = view.getTag();
         String tag = rawTag instanceof String s ? s : "";
-        if (tag.contains(".for-action-key")) return;
+        if (tag.contains(".for-action-key")
+                || hasToken(tag, ".expression-search-container")
+                || hasToken(tag, ".search-candidate-divider")) return;
         if (view instanceof TextView tv) {
             if (keyTypeface != null) {
                 applyKeyTypeface(tv, keyTypeface, state);
@@ -4158,7 +4525,8 @@ public final class ColorOs17KeyboardRuntime {
 
     private static View findVisibleByTag(View view, String expectedTag) {
         if (view == null) return null;
-        if (expectedTag.equals(view.getTag())
+        if (view instanceof ViewGroup
+                && expectedTag.equals(view.getTag())
                 && view.getVisibility() == View.VISIBLE
                 && view.getWidth() > 0 && view.getHeight() > 0) {
             return view;
@@ -4289,6 +4657,19 @@ public final class ColorOs17KeyboardRuntime {
         }
         state.originalBackgroundTints.clear();
 
+        if (!state.originalCardBgColors.isEmpty() && cardSetBgMethod != null) {
+            for (Map.Entry<View, ColorStateList> e : state.originalCardBgColors.entrySet()) {
+                try {
+                    ColorStateList csl = e.getValue();
+                    if (csl != null) {
+                        cardSetBgMethod.invoke(e.getKey(), csl.getDefaultColor());
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            state.originalCardBgColors.clear();
+        }
+
         for (Map.Entry<View, Float> e : state.originalElevations.entrySet()) {
             try {
                 e.getKey().setElevation(e.getValue());
@@ -4397,6 +4778,7 @@ public final class ColorOs17KeyboardRuntime {
         int appliedBottom;
         boolean initialTopSynced;
         int topSyncRetries;
+        int lastClipTop = -1;
         int lastClipW = -1;
         int lastClipH = -1;
 
@@ -4448,6 +4830,7 @@ public final class ColorOs17KeyboardRuntime {
         final Map<View, Rect> originalPaddings = new IdentityHashMap<>();
         final Map<View, Float> originalAlphas = new IdentityHashMap<>();
         final Map<View, ColorStateList> originalBackgroundTints = new IdentityHashMap<>();
+        final Map<View, ColorStateList> originalCardBgColors = new IdentityHashMap<>();
         final Map<View, Float> originalElevations = new IdentityHashMap<>();
         final Map<View, Float> originalTranslationZs = new IdentityHashMap<>();
         final Map<View, StateListAnimator> originalStateListAnimators = new IdentityHashMap<>();
@@ -4469,6 +4852,8 @@ public final class ColorOs17KeyboardRuntime {
         WeakReference<View> mainHeaderArea;
         WeakReference<View> sizedRootRef;
         WeakReference<View> activeKitchenBarRef;
+        WeakReference<View> activeKitchenSvRef;
+        boolean activeKitchenIsAppBar;
         WeakReference<View> activeKitchenHeaderRef;
         int activeKitchenFallbackTop;
         float activeKitchenOrigAlpha = 1f;

@@ -162,8 +162,8 @@ public final class ColorOs17BlurController {
                 ? resolveExistingTopRadius(currentBg, configuredTopR)
                 : configuredTopR;
 
-        // Clear any legacy Window-level FLAG_BLUR_BEHIND so only our clipped surface blurs.
-        Window window = resolveWindow(inputView);
+        // Clear any legacy Window-level FLAG_BLUR_BEHIND on docked IME windows so only our clipped surface blurs.
+        Window window = isDocked ? resolveWindow(inputView) : null;
         if (window != null) {
             try {
                 WindowManager.LayoutParams lp = window.getAttributes();
@@ -178,9 +178,9 @@ public final class ColorOs17BlurController {
                 && isCrossWindowBlurSupported(keyboardRoot.getContext())
                 && BLUR_FAILURES.get() < MAX_BLUR_FAILURES;
 
+        float bottomRadius = isDocked ? 0f : topRadius;
         if (!externalBlur) {
             boolean wantNav = isDocked && cfg.seamlessNavBar;
-            float bottomRadius = isDocked ? 0f : topRadius;
 
             if (wantNav) {
                 ViewGroup targetParent = null;
@@ -228,9 +228,13 @@ public final class ColorOs17BlurController {
                             !palette.dark);
                 }
             } else {
-                clearNavigationStrip();
+                if (navStripView != null || navStripParent != null) {
+                    clearNavigationStrip();
+                }
                 navStripJoined = false;
-                restoreWindowNavBarState();
+                if (styledWindow != null) {
+                    restoreWindowNavBarState();
+                }
             }
 
             applyRootGlassBackground(keyboardRoot, wantBlur ? cfg.blurRadiusPx : 0,
@@ -238,12 +242,16 @@ public final class ColorOs17BlurController {
         } else {
             // Defer blur & nav strip to external Frosted Glass, clean up ours if previously installed.
             restoreRootBackgroundIfOwned();
-            clearNavigationStrip();
-            restoreWindowNavBarState();
+            if (navStripView != null || navStripParent != null) {
+                clearNavigationStrip();
+            }
+            if (styledWindow != null) {
+                restoreWindowNavBarState();
+            }
         }
 
-        // Apply the top panel contour rim overlay in both standalone and coexisting modes.
-        updatePanelContourOverlay(keyboardRoot, w, h, topRadius, cfg, palette, density);
+        // Apply the panel contour rim overlay (top-only when docked, full 4-corner when floating).
+        updatePanelContourOverlay(keyboardRoot, w, h, topRadius, bottomRadius, cfg, palette, density);
     }
 
     /**
@@ -470,6 +478,7 @@ public final class ColorOs17BlurController {
             int width,
             int height,
             float topRadius,
+            float bottomRadius,
             ColorOs17Prefs.Config cfg,
             ColorOs17Palette palette,
             float density) {
@@ -493,6 +502,7 @@ public final class ColorOs17BlurController {
         }
         panelContourOverlay.updateStyle(
                 topRadius,
+                bottomRadius,
                 palette.panelContourLineAlpha,
                 palette.panelInnerGlowAlpha,
                 palette.dark,
