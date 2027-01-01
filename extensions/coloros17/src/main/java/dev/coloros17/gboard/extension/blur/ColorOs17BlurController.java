@@ -47,9 +47,22 @@ import dev.coloros17.gboard.extension.theme.ColorOs17Prefs;
 public final class ColorOs17BlurController {
     private static final String TAG = "ColorOs17Blur";
     private static final int MAX_BLUR_FAILURES = 3;
+    private static final long BLUR_RETRY_COOLDOWN_MS = 5_000L;
 
     private static final AtomicBoolean HIDDEN_API_READY = new AtomicBoolean();
     private static final AtomicInteger BLUR_FAILURES = new AtomicInteger();
+    private static volatile long lastBlurFailureMs;
+
+    private static boolean isBlurAllowed() {
+        int fails = BLUR_FAILURES.get();
+        if (fails < MAX_BLUR_FAILURES) return true;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - lastBlurFailureMs >= BLUR_RETRY_COOLDOWN_MS) {
+            BLUR_FAILURES.set(0);
+            return true;
+        }
+        return false;
+    }
 
     private View blurRoot;
     private Object blurWindowToken;
@@ -176,7 +189,7 @@ public final class ColorOs17BlurController {
 
         boolean wantBlur = cfg.effectiveBlur(keyboardRoot.getContext())
                 && isCrossWindowBlurSupported(keyboardRoot.getContext())
-                && BLUR_FAILURES.get() < MAX_BLUR_FAILURES;
+                && isBlurAllowed();
 
         if (isDocked && (blurRoot != keyboardRoot || (window != null && styledWindow != window))) {
             navBlurFailCount = 0;
@@ -350,7 +363,7 @@ public final class ColorOs17BlurController {
             }
             boolean wantBlur = cfg.effectiveBlur(keyboardRoot.getContext())
                     && isCrossWindowBlurSupported(keyboardRoot.getContext())
-                    && BLUR_FAILURES.get() < MAX_BLUR_FAILURES
+                    && isBlurAllowed()
                     && navBlurFailCount < MAX_NAV_BLUR_FAILURES;
             if (wantBlur && (navRawBlurDrawable == null || navStripView.getBackground() != navCompositeBackground)) {
                 return false;
@@ -414,8 +427,19 @@ public final class ColorOs17BlurController {
                     compositeBackground = new SafeBlurLayerDrawable(rawBlurDrawable, panelTintDrawable);
                     compositeBackground.setBlurFailureListener(err -> {
                         BLUR_FAILURES.incrementAndGet();
-                        Log.w(TAG, "BackgroundBlurDrawable draw failed; falling back", err);
-                        root.post(this::restoreRootBackgroundIfOwned);
+                        lastBlurFailureMs = android.os.SystemClock.uptimeMillis();
+                        Log.w(TAG, "BackgroundBlurDrawable draw failed; falling back to rounded tint", err);
+                        root.post(() -> {
+                            try {
+                                if (blurRoot == root && panelTintDrawable != null) {
+                                    rawBlurDrawable = null;
+                                    compositeBackground = null;
+                                    appliedBlurRadius = -1;
+                                    root.setBackground(panelTintDrawable);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        });
                     });
                 }
                 if (appliedBlurRadius != blurRadiusPx

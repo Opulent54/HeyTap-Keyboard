@@ -147,6 +147,21 @@ public final class ColorOs17KeyboardRuntime {
         }
     }
 
+    /**
+     * Ultra-cheap guard called on ACTION_DOWN so a missed window-visibility callback can never
+     * leave the keyboard stuck in Gboard's default layout.
+     */
+    public static void ensureActiveOnTouch(View inputView) {
+        try {
+            if (inputView == null || !inputView.isAttachedToWindow()) return;
+            SessionState state = SESSIONS.get(inputView);
+            if (state == null || state.hiding || state.vto == null || !state.vto.isAlive()) {
+                onInputViewAttached(inputView);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void onAccessPointsPanelAttached(View panelView) {
         try {
             if (panelView == null) return;
@@ -773,7 +788,7 @@ public final class ColorOs17KeyboardRuntime {
                         boolean needsRelayout = applyIfReady(inputView, state);
                         updateKitchenClipBounds(state);
                         updateScrollClipBounds(state);
-                        if (needsRelayout && state.preDrawSkipCount < 2) {
+                        if (needsRelayout && state.preDrawSkipCount < 1) {
                             state.preDrawSkipCount++;
                             return false;
                         }
@@ -793,6 +808,15 @@ public final class ColorOs17KeyboardRuntime {
         if (state.layoutListener == null) {
             View.OnLayoutChangeListener layout = (v, l, t, r, b, ol, ot, or, ob) -> {
                 state.structureDirty = true;
+                try {
+                    if (v.isAttachedToWindow() && v.isShown()
+                            && (state.hiding || state.vto == null || !state.vto.isAlive())) {
+                        state.hiding = false;
+                        cancelPendingCleanup(state);
+                        installObservers(v, state);
+                    }
+                } catch (Throwable ignored) {
+                }
             };
             inputView.addOnLayoutChangeListener(layout);
             state.layoutListener = layout;
@@ -1063,6 +1087,11 @@ public final class ColorOs17KeyboardRuntime {
         if (view instanceof ViewGroup vg && clsName.endsWith(".AccessPointsBar")) {
             state.accessPointsBar = new WeakReference<>(vg);
         }
+        // Always treat expression footer/header navigation containers as transparent inner surfaces.
+        if (clsName.endsWith(".FixedHeightNavigationRow")
+                || clsName.endsWith(".ScrollableNavigationView")) {
+            state.targets.add(new TaggedTarget(view, ".navbar.for-expression", KIND_SURFACE));
+        }
 
         // Detect Gboard's Toolbox Overflow Menu (AccessPointsPanelV2: Settings, Sticker, GIF, Theme,
         // One-handed, Text editing, Edit button) so the entire menu matches our ColorOS 17 glass theme!
@@ -1307,7 +1336,7 @@ public final class ColorOs17KeyboardRuntime {
                 || tag.startsWith(".candidates-area")
                 || tag.contains(".expression-header")
                 || tag.contains(".navbar.for-expression")
-                || tag.equals(".bg.expression-keyboard-background");
+                || tag.contains(".expression-keyboard-background");
     }
 
     private static boolean hasToken(String tag, String token) {
@@ -1612,9 +1641,13 @@ public final class ColorOs17KeyboardRuntime {
                 state.qwertyRootHeight = 0;
                 state.savedNavGapPx = 0;
             }
-            if (hasVisibleSpacebar && state.extendedRootBottomPx == 0
-                    && root.getHeight() > Math.round(180f * density)) {
-                state.qwertyRootHeight = root.getHeight();
+            if (hasVisibleSpacebar) {
+                if (state.extendedRootBottomPx > 0) {
+                    layoutChanged |= restoreRootBottomHeight(state);
+                }
+                if (root.getHeight() > Math.round(180f * density)) {
+                    state.qwertyRootHeight = root.getHeight();
+                }
             }
         }
         boolean isFullScrollPanel = isDockedRoot && cfg.enabled && !hasVisibleSpacebar && !state.scrollablePanels.isEmpty();
@@ -1692,6 +1725,26 @@ public final class ColorOs17KeyboardRuntime {
         float floatZ = 24f * density;
         float bandPadPx = 16f * density;
 
+        // Fallback: if no .keyboard-header-area* tag was matched (e.g. Stickers res/7NI.xml uses
+        // ScrollableNavigationView), resolve the topmost visible ScrollableNavigationView.
+        if (headerArea == null || !headerArea.isAttachedToWindow() || headerArea.getVisibility() != View.VISIBLE) {
+            headerArea = findTopScrollableHeader(root, rootTop, rootH, density);
+        }
+
+        // Always keep top header transparent and elevated strictly above all scrolling content.
+        int headerBot = rootTop;
+        if (headerArea != null && headerArea.isAttachedToWindow() && headerArea.getVisibility() == View.VISIBLE) {
+            clearNonGlassBackground(headerArea, state);
+            clearNonGlassContainerTree(headerArea, state, 6);
+            clearHeaderScrimViews(headerArea, state);
+            liftFloatingView(headerArea, floatZ, state);
+            int[] hdrLoc = new int[2];
+            headerArea.getLocationInWindow(hdrLoc);
+            if (headerArea.getHeight() > 0) {
+                headerBot = Math.max(rootTop, hdrLoc[1] + headerArea.getHeight());
+            }
+        }
+
         // 1. Measure nav gap only while root is unextended to prevent doubling/oscillation.
         int prevRootExtend = (state.sizedRootRef != null && state.sizedRootRef.get() == root)
                 ? state.extendedRootBottomPx : 0;
@@ -1703,7 +1756,7 @@ public final class ColorOs17KeyboardRuntime {
         int baseHeight = state.qwertyRootHeight > Math.round(180f * density)
                 ? state.qwertyRootHeight
                 : (state.origRootHeight > 0 ? state.origRootHeight : Math.max(0, rootH - prevRootExtend));
-        int desiredRootHeight = baseHeight + navGapPx;
+        int desiredRootHeight = Math.min(decor.getHeight(), baseHeight + navGapPx);
 
         boolean changed = false;
         boolean rootJustChanged = false;
@@ -1724,25 +1777,6 @@ public final class ColorOs17KeyboardRuntime {
         }
         if (rootJustChanged) {
             return true;
-        }
-
-        // Fallback: if no .keyboard-header-area* tag was matched (e.g. Stickers res/7NI.xml uses
-        // ScrollableNavigationView), resolve the topmost visible ScrollableNavigationView.
-        if (headerArea == null || !headerArea.isAttachedToWindow() || headerArea.getVisibility() != View.VISIBLE) {
-            headerArea = findTopScrollableHeader(root, rootTop, rootH, density);
-        }
-
-        // Always keep top header transparent and elevated strictly above all scrolling content.
-        int headerBot = rootTop;
-        if (headerArea != null && headerArea.isAttachedToWindow() && headerArea.getVisibility() == View.VISIBLE) {
-            clearNonGlassContainerTree(headerArea, state, 4);
-            clearHeaderScrimViews(headerArea, state);
-            liftFloatingView(headerArea, floatZ, state);
-            int[] hdrLoc = new int[2];
-            headerArea.getLocationInWindow(hdrLoc);
-            if (headerArea.getHeight() > 0) {
-                headerBot = Math.max(rootTop, hdrLoc[1] + headerArea.getHeight());
-            }
         }
         int headerOnlyOverlap = clampInt(headerBot - rootTop, 0, maxTopHeaderH);
         View foundKitchenBar = null;
@@ -1803,7 +1837,8 @@ public final class ColorOs17KeyboardRuntime {
             if (kitchen != null && kitchen.view != null) {
                 foundKitchenBar = kitchen.view;
                 float kitchenZ = floatZ * 0.5f;
-                clearNonGlassContainerTree(kitchen.view, state, 2);
+                clearNonGlassBackground(kitchen.view, state);
+                clearNonGlassContainerTree(kitchen.view, state, 6);
                 liftFloatingView(kitchen.view, kitchenZ, state);
                 if (state.activeKitchenBarRef == null || state.activeKitchenBarRef.get() != kitchen.view) {
                     restoreKitchenClipBounds(state);
@@ -1863,7 +1898,9 @@ public final class ColorOs17KeyboardRuntime {
             boolean hasFooter = hasFooterTabs || footerBar != null;
             int footerOverlapPx = 0;
             if (footerBar != null) {
-                clearNonGlassContainerTree(footerBar, state, 3);
+                clearNonGlassBackground(footerBar, state);
+                clearNonGlassContainerTree(footerBar, state, 6);
+                clearHeaderScrimViews(footerBar, state);
                 clearElevationAndShadow(footerBar, state);
                 liftFloatingView(footerBar, floatZ, state);
                 liftBranchAbove(footerBar, marginTarget, root, floatZ, state);
@@ -2763,6 +2800,10 @@ public final class ColorOs17KeyboardRuntime {
                 if (maxDepth > 0) {
                     clearHeaderScrimRecursive(sub, minW, minH, state, maxDepth - 1);
                 }
+            } else if (ch instanceof ImageView
+                    && ch.getTag() instanceof String t
+                    && t.contains(".for-expression-navigation.arrow")) {
+                clearNonGlassBackground(ch, state);
             } else if (!(ch instanceof ImageView) && !(ch instanceof TextView)
                     && !ch.isClickable()
                     && ch.getWidth() >= minW && ch.getHeight() >= minH) {
@@ -4602,6 +4643,9 @@ public final class ColorOs17KeyboardRuntime {
             state.hideCleanup = null;
             if (state.hiding) {
                 detachPreDraw(state);
+                restoreRootBottomHeight(state);
+                state.qwertyRootHeight = 0;
+                state.savedNavGapPx = 0;
             }
         };
         state.hideCleanup = cleanup;

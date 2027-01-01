@@ -35,6 +35,9 @@ public final class ColorOs17MotionRuntime {
             if (event == null || SpacebarRamblerController.get().isDispatchingSynthetic()) {
                 return false;
             }
+            if (inputView != null && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                ColorOs17KeyboardRuntime.ensureActiveOnTouch(inputView);
+            }
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
                 DampedSpringEngine.get().updateLiveTouchScreenPos(event.getRawX(), event.getRawY());
