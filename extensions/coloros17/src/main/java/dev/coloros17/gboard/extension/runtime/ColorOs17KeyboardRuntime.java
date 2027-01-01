@@ -1537,7 +1537,7 @@ public final class ColorOs17KeyboardRuntime {
 
         boolean changed = false;
         int maxRootExtend = Math.round(96f * density);
-        int maxTopHeaderH = Math.round(74f * density);
+        int maxTopHeaderH = Math.round(88f * density);
         int maxBotOverlap = Math.round(140f * density);
         int maxFloatH = Math.round(120f * density);
         float floatZ = 12f * density;
@@ -1582,6 +1582,7 @@ public final class ColorOs17KeyboardRuntime {
         int safeNavBot = decorBot - navGapPx;
         View headerArea = state.mainHeaderArea != null ? state.mainHeaderArea.get() : null;
         boolean hasEmojiKitchen = hasVisibleEmojiKitchenStrip(root);
+        boolean hasFooterTabs = hasVisibleKind(state, KIND_EXPRESSION_TAB);
 
         // 2. Style & extend each primary full-height scrollable panel cleanly.
         int minPrimaryW = Math.round(rootW * 0.65f);
@@ -1617,25 +1618,32 @@ public final class ColorOs17KeyboardRuntime {
             int rawTopOverlap = Math.max(0, unbledTop - rootTop);
 
             // Only pull the scrollable list up behind a single clean top header row.
-            // Skip negative topMargin for Emoji Kitchen (avoids colliding with kitchen strip / Recent emojis),
-            // WRAP_CONTENT lists (like Clipboard, which would shorten/shift), and multi-row top headers.
+            // Skip negative topMargin for Emoji Kitchen (keeps scrolled-off kitchen items clipped),
+            // WRAP_CONTENT lists (like Clipboard, which would shorten/shift), and multi-row headers.
             boolean allowTopBleed = !isWrapContent
                     && rawTopOverlap > 0
                     && rawTopOverlap <= maxTopHeaderH
                     && !(isEmojiBody && hasEmojiKitchen);
             int topOverlap = allowTopBleed ? rawTopOverlap : 0;
 
+            // Never pull a list downward with negative bottomMargin when an expression footer bar
+            // (ABC | Emoji | GIF | Sticker | ;- | Backspace) sits below it — doing so displaces
+            // the footer bar upward on top of the scrolling items.
+            boolean hasFooterBelow = hasFooterTabs || hasFooterSiblingBelow(sv, root, unbledBot, density);
             int targetBot = (state.extendedRootBottomPx <= 0 && decorBot - (rootTop + rootH) > maxRootExtend)
                     ? (rootTop + rootH)
                     : decorBot;
-            int botMarginOverlap = isWrapContent
+            int botMarginOverlap = (isWrapContent || hasFooterBelow)
                     ? 0
                     : clampInt(targetBot - unbledBot, 0, maxBotOverlap);
             int safeContentBot = Math.min(unbledBot, safeNavBot);
             int effectiveBot = Math.min(targetBot, unbledBot + botMarginOverlap);
-            int botPadOverlap = clampInt(
-                    Math.max(effectiveBot - safeContentBot, navGapPx > 0 ? Math.max(0, unbledBot - safeNavBot) : 0),
-                    0, maxBotOverlap);
+            int botPadOverlap = hasFooterBelow
+                    ? 0
+                    : clampInt(
+                            Math.max(effectiveBot - safeContentBot,
+                                    navGapPx > 0 ? Math.max(0, unbledBot - safeNavBot) : 0),
+                            0, maxBotOverlap);
 
             activePanels.put(sv, Boolean.TRUE);
             if (saved == null) {
@@ -1673,8 +1681,17 @@ public final class ColorOs17KeyboardRuntime {
                 sv.setPadding(saved.origPadLeft, desiredPadTop, saved.origPadRight, desiredPadBot);
                 needMarginUpdate = true;
             }
-            if (sv.getClipToPadding()) sv.setClipToPadding(false);
-            if (sv.getClipChildren()) sv.setClipChildren(false);
+
+            // Only disable clipToPadding when we actually added paddingTop/paddingBottom for bleed.
+            // ALWAYS keep clipChildren=true on sv so scrolled-off items (e.g. Emoji Kitchen rows)
+            // never escape outside sv onto the top header or bottom footer bar.
+            boolean wantClipToPadding = (topOverlap == 0 && botPadOverlap == 0) && saved.origClipToPadding;
+            if (sv.getClipToPadding() != wantClipToPadding) {
+                sv.setClipToPadding(wantClipToPadding);
+            }
+            if (!sv.getClipChildren()) {
+                sv.setClipChildren(true);
+            }
             saved.appliedTop = topOverlap;
             saved.appliedBottom = botMarginOverlap;
             if (needMarginUpdate) {
@@ -1684,17 +1701,16 @@ public final class ColorOs17KeyboardRuntime {
             // Ensure the scrolling container itself has no opaque black backing over blurred glass.
             clearNonGlassBackground(sv, state);
 
-            // Unclip ancestors all the way up to root (handles deep CategoryViewPager Sticker trees)
-            // and float header/footer rows cleanly above the blurred edge.
-            View cur = sv;
-            for (int depth = 0; depth < 18 && cur != null && cur != root; depth++) {
-                android.view.ViewParent parentObj = cur.getParent();
-                if (!(parentObj instanceof ViewGroup parent)) break;
-                unclipViewGroup(parent, state);
-                if (parent != root) {
-                    clearNonGlassContainerBackground(parent, state);
-                }
-                if (topOverlap > 0 || botPadOverlap > 0) {
+            // Only unclip ancestors & lift header/footer siblings when sv actually bleeds over them.
+            if (topOverlap > 0 || botMarginOverlap > 0) {
+                View cur = sv;
+                for (int depth = 0; depth < 18 && cur != null && cur != root; depth++) {
+                    android.view.ViewParent parentObj = cur.getParent();
+                    if (!(parentObj instanceof ViewGroup parent)) break;
+                    unclipViewGroup(parent, state);
+                    if (parent != root) {
+                        clearNonGlassContainerBackground(parent, state);
+                    }
                     for (int j = 0, c = parent.getChildCount(); j < c; j++) {
                         View sib = parent.getChildAt(j);
                         if (sib == cur || sib.getVisibility() != View.VISIBLE
@@ -1706,14 +1722,14 @@ public final class ColorOs17KeyboardRuntime {
                         int sibTop = sibLoc[1];
                         int sibBot = sibTop + sib.getHeight();
                         boolean inHeaderZone = topOverlap > 0 && sibBot <= unbledTop + 4;
-                        boolean inFooterZone = botPadOverlap > 0 && sibTop >= safeContentBot - 4;
+                        boolean inFooterZone = botMarginOverlap > 0 && sibTop >= safeContentBot - 4;
                         if (inHeaderZone || inFooterZone) {
                             liftFloatingView(sib, floatZ, state);
                             clearNonGlassContainerBackground(sib, state);
                         }
                     }
+                    cur = parent;
                 }
-                cur = parent;
             }
 
             float topBand = topOverlap > 0 ? topOverlap + bandPadPx : 0f;
@@ -1722,16 +1738,40 @@ public final class ColorOs17KeyboardRuntime {
                     sv, panelFillArgb, enableScrollBlur, density, topBand, botBand);
         }
 
-        // Keep top header transparent (and elevated when a list bleeds behind it).
+        // Keep top header transparent (and elevated only when a list actually bleeds behind it).
+        boolean anyTopBleed = false;
+        boolean anyBotBleed = false;
+        for (ScrollBleedSaved s : state.scrollBleedStates.values()) {
+            if (s.appliedTop > 0) anyTopBleed = true;
+            if (s.appliedBottom > 0) anyBotBleed = true;
+        }
         if (headerArea != null && headerArea.isAttachedToWindow() && headerArea.getVisibility() == View.VISIBLE) {
             clearNonGlassContainerBackground(headerArea, state);
-            if (!state.scrollBleedStates.isEmpty()) {
-                for (ScrollBleedSaved s : state.scrollBleedStates.values()) {
-                    if (s.appliedTop > 0) {
-                        liftFloatingView(headerArea, floatZ, state);
-                        break;
+            if (anyTopBleed) {
+                liftFloatingView(headerArea, floatZ, state);
+            }
+        }
+        if (!anyTopBleed && !anyBotBleed) {
+            if (!state.unclippedAncestors.isEmpty()) {
+                for (Map.Entry<ViewGroup, ClipSaved> e : state.unclippedAncestors.entrySet()) {
+                    try {
+                        ViewGroup vg = e.getKey();
+                        ClipSaved cs = e.getValue();
+                        vg.setClipChildren(cs.origClipChildren);
+                        vg.setClipToPadding(cs.origClipToPadding);
+                    } catch (Throwable ignored) {
                     }
                 }
+                state.unclippedAncestors.clear();
+            }
+            if (!state.liftedFloatingViews.isEmpty()) {
+                for (Map.Entry<View, Float> e : state.liftedFloatingViews.entrySet()) {
+                    try {
+                        e.getKey().setTranslationZ(e.getValue());
+                    } catch (Throwable ignored) {
+                    }
+                }
+                state.liftedFloatingViews.clear();
             }
         }
 
@@ -1748,6 +1788,45 @@ public final class ColorOs17KeyboardRuntime {
             }
         }
         return changed;
+    }
+
+    private static boolean hasFooterSiblingBelow(
+            ViewGroup sv,
+            View root,
+            int unbledBot,
+            float density) {
+        int minH = Math.round(28f * density);
+        int maxH = Math.round(80f * density);
+        int[] sibLoc = new int[2];
+        View cur = sv;
+        for (int depth = 0; depth < 14 && cur != null && cur != root; depth++) {
+            android.view.ViewParent parentObj = cur.getParent();
+            if (!(parentObj instanceof ViewGroup parent)) break;
+            for (int j = 0, c = parent.getChildCount(); j < c; j++) {
+                View sib = parent.getChildAt(j);
+                if (sib == cur || sib.getVisibility() != View.VISIBLE
+                        || sib.getHeight() < minH || sib.getHeight() > maxH) {
+                    continue;
+                }
+                sib.getLocationInWindow(sibLoc);
+                if (sibLoc[1] >= unbledBot - 4 && countInteractiveDescendants(sib) >= 2) {
+                    return true;
+                }
+            }
+            cur = parent;
+        }
+        return false;
+    }
+
+    private static int countInteractiveDescendants(View view) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return 0;
+        if (isSoftKeyWrapper(view) || view.isClickable()) return 1;
+        if (!(view instanceof ViewGroup vg)) return 0;
+        int total = 0;
+        for (int i = 0, c = vg.getChildCount(); i < c && total < 2; i++) {
+            total += countInteractiveDescendants(vg.getChildAt(i));
+        }
+        return total;
     }
 
     private static boolean hasVisibleEmojiKitchenStrip(View view) {
